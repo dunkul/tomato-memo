@@ -211,7 +211,7 @@ function emptyText(): string {
   display: flex;
   flex-direction: column;
   height: 100%;
-  background: #fafaf8;
+  background: var(--paper);
 }
 
 .tabs {
@@ -219,7 +219,7 @@ function emptyText(): string {
   display: flex;
   gap: 4px;
   padding: 8px 10px 0;
-  border-bottom: 1px solid #e4e2dc;
+  border-bottom: 1px solid var(--line);
 }
 
 .tab {
@@ -227,17 +227,21 @@ function emptyText(): string {
   border: 0;
   border-bottom: 2px solid transparent;
   background: transparent;
-  color: #6b675e;
+  color: var(--ink-muted);
   font-weight: 600;
 }
 
 .tab.active {
-  color: #2a2722;
-  border-bottom-color: #d9534f;
+  color: var(--ink);
+  border-bottom-color: var(--tab-mark);
+}
+
+.tab:active {
+  color: var(--ink);
 }
 
 .tab:focus-visible {
-  outline: 2px solid #8a6d00;
+  outline: 2px solid var(--focus);
   outline-offset: -2px;
 }
 
@@ -251,17 +255,17 @@ function emptyText(): string {
   width: 100%;
   height: 32px;
   padding: 0 32px 0 10px;
-  border: 1px solid #d8d5cd;
+  border: 1px solid var(--field-edge);
   border-radius: 6px;
-  background: #fff;
+  background: var(--surface);
   color: inherit;
   font: inherit;
-  outline: none;
 }
 
-.search-input:focus {
-  border-color: #b9a24a;
-  box-shadow: 0 0 0 2px rgb(185 162 74 / 0.25);
+/* 테두리는 그대로 두고 바깥 테두리선으로 포커스를 보인다. */
+.search-input:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
 }
 
 .search-input::-webkit-search-cancel-button {
@@ -285,7 +289,17 @@ function emptyText(): string {
 
 .search-clear:hover {
   opacity: 1;
-  background: rgb(0 0 0 / 0.06);
+  background: var(--shade-hover);
+}
+
+.search-clear:active {
+  background: var(--shade-pressed);
+}
+
+.search-clear:focus-visible {
+  opacity: 1;
+  outline: 2px solid var(--focus);
+  outline-offset: -1px;
 }
 
 .search-clear svg {
@@ -305,8 +319,8 @@ function emptyText(): string {
   margin: 0 10px 8px;
   padding: 6px 10px;
   border-radius: 6px;
-  background: #fdecec;
-  color: #9b1c1c;
+  background: var(--error-bg);
+  color: var(--error-ink);
   font-size: 12px;
 }
 
@@ -319,6 +333,11 @@ function emptyText(): string {
   background: transparent;
   text-decoration: underline;
   font-size: 12px;
+}
+
+.message-close:focus-visible {
+  outline: 2px solid var(--error-ink);
+  outline-offset: 1px;
 }
 
 .items {
@@ -340,19 +359,23 @@ function emptyText(): string {
   gap: 10px;
   width: 100%;
   padding: 8px 10px 8px 8px;
-  border: 1px solid #e7e4dd;
+  border: 1px solid var(--line-card);
   border-radius: 8px;
-  background: #fff;
+  background: var(--surface);
   text-align: left;
 }
 
 button.item-main:hover {
-  border-color: #cfcabe;
-  background: #fffdf6;
+  border-color: var(--line-card-hover);
+  background: var(--surface-hover);
+}
+
+button.item-main:active {
+  background: var(--surface-pressed);
 }
 
 button.item-main:focus-visible {
-  outline: 2px solid #8a6d00;
+  outline: 2px solid var(--focus);
   outline-offset: 1px;
 }
 
@@ -383,7 +406,7 @@ button.item-main:focus-visible {
   overflow: hidden;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
-  color: #6b675e;
+  color: var(--ink-muted);
   font-size: 12.5px;
   line-height: 1.45;
   word-break: break-all;
@@ -395,15 +418,15 @@ button.item-main:focus-visible {
   flex-direction: column;
   align-items: flex-end;
   gap: 4px;
-  color: #8a867c;
+  color: var(--ink-subtle);
   font-size: 12px;
 }
 
 .item-badge {
   padding: 0 6px;
   border-radius: 8px;
-  background: #efede7;
-  color: #6b675e;
+  background: var(--surface-badge);
+  color: var(--ink-muted);
   font-size: 11px;
   line-height: 18px;
 }
@@ -416,22 +439,34 @@ button.item-main:focus-visible {
 
 .action {
   padding: 3px 10px;
-  border: 1px solid #d8d5cd;
+  border: 1px solid var(--line-control);
   border-radius: 5px;
-  background: #fff;
+  background: var(--surface);
   font-size: 12px;
 }
 
 .action:hover {
-  background: #f4f2ec;
+  background: var(--surface-pressed);
+}
+
+.action:active {
+  border-color: var(--line-card-hover);
+}
+
+.action:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
 }
 
 .action.danger {
-  color: #a12a2a;
+  color: var(--danger);
 }
 
+/* 비활성은 흐림, 바탕, 커서 세 가지로 보인다. */
 .action:disabled {
   opacity: 0.5;
+  background: var(--surface-pressed);
+  cursor: not-allowed;
 }
 
 .empty {
@@ -439,14 +474,14 @@ button.item-main:focus-visible {
   margin: 0;
   padding: 40px 10px;
   text-align: center;
-  color: #8a867c;
+  color: var(--ink-subtle);
 }
 
 .footer {
   flex: none;
   padding: 8px 10px;
-  border-top: 1px solid #e4e2dc;
-  color: #8a867c;
+  border-top: 1px solid var(--line);
+  color: var(--ink-subtle);
   font-size: 12px;
   text-align: center;
 }

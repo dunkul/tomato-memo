@@ -1,11 +1,47 @@
 /* 글꼴은 시스템 글꼴을 쓴다. 웹폰트를 내려받지 않는다. */
 :root {
-  font-family: "Malgun Gothic", "Apple SD Gothic Neo", sans-serif;
-  font-size: 14px;
-  color: #2a2722;
-  -webkit-font-smoothing: antialiased;
+  /* 색은 모두 여기서 정한다. 글자는 배경과 4.5:1, 입력칸 테두리와 포커스 표시는 3:1 이상. */
+  --font-ui: "Malgun Gothic", "Apple SD Gothic Neo", sans-serif;
+  --ink: #2a2722;
+  --ink-muted: #6b675e;
+  --ink-subtle: #736f66;
+  --paper: #fafaf8;
+  --surface: #ffffff;
+  --surface-hover: #fffdf6;
+  --surface-pressed: #f4f2ec;
+  --surface-badge: #efede7;
+  --line: #e4e2dc;
+  --line-card: #e7e4dd;
+  --line-card-hover: #cfcabe;
+  --line-control: #d8d5cd;
+  --field-edge: #949086;
+  --focus: #8a6d00;
+  --tab-mark: #d9534f;
+  --danger: #a12a2a;
+  --error-ink: #9b1c1c;
+  --error-bg: #fdecec;
+  --shade-hover: rgb(0 0 0 / 0.08);
+  --shade-pressed: rgb(0 0 0 / 0.14);
+  --shade-active: rgb(0 0 0 / 0.1);
+  --shade-select: rgb(0 0 0 / 0.15);
+  --shade-edge: rgb(0 0 0 / 0.25);
+  --shade-line: rgb(0 0 0 / 0.12);
+
+  /* 메모 색 6가지: 바탕, 머리줄, 강조(머리줄 위 3:1 이상) */
+  --yellow-bg: #fff3b0; --yellow-header: #fbe57d; --yellow-accent: #8a6d00;
+  --green-bg: #dcf3cc;  --green-header: #bfe6a6;  --green-accent: #3f6b22;
+  --pink-bg: #ffdde5;   --pink-header: #fdc2d0;   --pink-accent: #9b2f4c;
+  --purple-bg: #e8e0fa; --purple-header: #d4c6f5; --purple-accent: #5a3e9e;
+  --blue-bg: #d7ebfa;   --blue-header: #b8daf5;   --blue-accent: #22578a;
+  --gray-bg: #ececec;   --gray-header: #d9d9d9;   --gray-accent: #4a4a4a;
+
   /* 머리줄 높이. src-tauri/src/geometry.rs의 HEADER_HEIGHT와 같아야 한다. */
   --header-height: 32px;
+
+  font-family: var(--font-ui);
+  font-size: 14px;
+  color: var(--ink);
+  -webkit-font-smoothing: antialiased;
 }
 
 * {
@@ -17,16 +53,16 @@ body,
 #app {
   margin: 0;
   height: 100%;
-  overflow: hidden;
+  overflow: clip;
 }
 
 /* 메모 색. 불투명한 단색 배경을 쓴다. */
-.color-yellow { --bg: #fff3b0; --header: #fbe57d; --accent: #8a6d00; }
-.color-green  { --bg: #dcf3cc; --header: #bfe6a6; --accent: #3f6b22; }
-.color-pink   { --bg: #ffdde5; --header: #fdc2d0; --accent: #9b2f4c; }
-.color-purple { --bg: #e8e0fa; --header: #d4c6f5; --accent: #5a3e9e; }
-.color-blue   { --bg: #d7ebfa; --header: #b8daf5; --accent: #22578a; }
-.color-gray   { --bg: #ececec; --header: #d9d9d9; --accent: #4a4a4a; }
+.color-yellow { --bg: var(--yellow-bg); --header: var(--yellow-header); --accent: var(--yellow-accent); }
+.color-green  { --bg: var(--green-bg);  --header: var(--green-header);  --accent: var(--green-accent); }
+.color-pink   { --bg: var(--pink-bg);   --header: var(--pink-header);   --accent: var(--pink-accent); }
+.color-purple { --bg: var(--purple-bg); --header: var(--purple-header); --accent: var(--purple-accent); }
+.color-blue   { --bg: var(--blue-bg);   --header: var(--blue-header);   --accent: var(--blue-accent); }
+.color-gray   { --bg: var(--gray-bg);   --header: var(--gray-header);   --accent: var(--gray-accent); }
 
 .note {
   display: flex;
@@ -77,21 +113,32 @@ button {
   opacity: 0.6;
 }
 
-.icon:hover,
+.icon:hover {
+  opacity: 1;
+  background: var(--shade-hover);
+}
+
+/* 키보드 포커스는 마우스를 올린 것과 다르게, 강조색 테두리로 보인다. */
 .icon:focus-visible {
   opacity: 1;
-  background: rgb(0 0 0 / 0.08);
-  outline: none;
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.icon:active {
+  background: var(--shade-pressed);
 }
 
 .icon.active {
   opacity: 1;
   color: var(--accent);
-  background: rgb(0 0 0 / 0.1);
+  background: var(--shade-active);
 }
 
 .icon:disabled {
   opacity: 0.3;
+  background: transparent;
+  cursor: not-allowed;
 }
 
 .icon svg {
@@ -121,7 +168,7 @@ button {
   width: 18px;
   height: 18px;
   padding: 0;
-  border: 1px solid rgb(0 0 0 / 0.25);
+  border: 1px solid var(--shade-edge);
   border-radius: 50%;
   background: var(--bg);
 }
@@ -163,7 +210,7 @@ button {
 }
 
 .editor::selection {
-  background: rgb(0 0 0 / 0.15);
+  background: var(--shade-select);
 }
 
 .status {
@@ -173,9 +220,9 @@ button {
   gap: 6px;
   padding: 4px 8px;
   font-size: 12px;
-  background: #fff;
-  color: #9b1c1c;
-  border-top: 1px solid rgb(0 0 0 / 0.12);
+  background: var(--surface);
+  color: var(--error-ink);
+  border-top: 1px solid var(--shade-line);
 }
 
 .status span {
@@ -189,4 +236,9 @@ button {
   background: transparent;
   text-decoration: underline;
   font-size: 12px;
+}
+
+.status-close:focus-visible {
+  outline: 2px solid var(--error-ink);
+  outline-offset: 1px;
 }
