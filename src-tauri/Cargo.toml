@@ -3,6 +3,7 @@ name = "tomato-memo"
 version = "0.1.0"
 description = "토마토메모: 바탕화면 메모 앱"
 authors = []
+license = "MIT"
 edition = "2024"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
@@ -34,6 +35,8 @@ lto = true
 opt-level = 3
 panic = "abort"
 strip = true
+# 배포 파일에 이 PC의 경로(사용자 이름 포함)가 들어가지 않게 한다.
+trim-paths = "all"
 
 [dev-dependencies]
 tempfile = "3.27.0"
