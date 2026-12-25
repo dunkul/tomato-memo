@@ -76,7 +76,7 @@ npm run test:web     # 화면 쪽 테스트
 
 ## 만든 방법
 
-이 프로그램은 Claude Code(Claude Opus 5.5)로 바이브 코딩해서 만들었습니다.
+이 프로그램은 Claude Code(Claude Opus 5.6)로 바이브 코딩해서 만들었습니다.
 
 ## 라이선스
 
