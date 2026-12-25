@@ -2,6 +2,7 @@ mod backup;
 mod commands;
 mod db;
 mod error;
+mod export;
 mod geometry;
 mod platform;
 mod state;
@@ -69,6 +70,7 @@ pub fn run() {
             commands::open_note,
             commands::restore_note,
             commands::purge_note,
+            commands::export_notes,
             commands::tabs_list,
             commands::tabs_get_note,
             commands::tabs_save,

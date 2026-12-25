@@ -16,6 +16,7 @@ fn main() {
         "open_note",
         "restore_note",
         "purge_note",
+        "export_notes",
         "tabs_list",
         "tabs_get_note",
         "tabs_save",

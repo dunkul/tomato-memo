@@ -206,6 +206,13 @@ pub fn get_window(conn: &Connection, id: &str) -> Result<Option<WindowState>> {
         .optional()?)
 }
 
+/// 휴지통에 없는 모든 메모. 만든 순서다. 내보낼 때 쓴다.
+pub fn all_notes(conn: &Connection) -> Result<Vec<Note>> {
+    let mut stmt = conn.prepare("SELECT * FROM notes WHERE deleted_at IS NULL ORDER BY created_at, rowid")?;
+    let rows = stmt.query_map([], read_note)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// 휴지통에 없고 숨기지 않은 메모와 창 상태.
 pub fn list_visible(conn: &Connection) -> Result<Vec<(String, WindowState)>> {
     let mut stmt = conn.prepare(
@@ -1097,6 +1104,18 @@ mod tests {
         trash_note(&mut db.conn, "a", 2).unwrap();
         assert_eq!(restore_note(&db.conn, "a").unwrap(), None);
         assert!(get_note(&db.conn, "a").unwrap().is_some());
+    }
+
+    #[test]
+    fn all_notes_leaves_out_the_trash() {
+        let mut db = TestDb::new();
+        create_note(&mut db.conn, "a", 1, &win()).unwrap();
+        create_note(&mut db.conn, "b", 2, &win()).unwrap();
+        create_note(&mut db.conn, "c", 3, &win()).unwrap();
+        save_content(&db.conn, "b", "버릴 것", 4).unwrap();
+        trash_note(&mut db.conn, "b", 5).unwrap();
+        let ids: Vec<String> = all_notes(&db.conn).unwrap().into_iter().map(|n| n.id).collect();
+        assert_eq!(ids, vec!["a", "c"]);
     }
 
     #[test]

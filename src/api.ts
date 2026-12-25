@@ -70,6 +70,13 @@ export interface TabsMenuAction {
   color: NoteColor | null;
 }
 
+/** 내보낸 결과. folder는 새로 만든 폴더다. */
+export interface ExportResult {
+  folder: string;
+  written: number;
+  failed: number;
+}
+
 export type { UnlistenFn };
 
 export const api = {
@@ -113,6 +120,8 @@ export const api = {
   restoreNote: (id: string) => invoke<void>("restore_note", { id }),
   /** 확인 창을 띄우고, 영구 삭제했으면 true. */
   purgeNote: (id: string) => invoke<boolean>("purge_note", { id }),
+  /** 폴더를 고르게 하고 모든 메모를 내보낸다. 폴더를 고르지 않았으면 null. */
+  exportNotes: () => invoke<ExportResult | null>("export_notes"),
   onNotesChanged: (handler: () => void) => listen<null>("notes-changed", () => handler()),
 
   // 탭 창. 여러 메모를 다루므로 메모 id를 넘긴다.

@@ -4,6 +4,7 @@
 
 use crate::db::{self, HideOutcome, Note, NoteSummary, TabSummary, TrashOutcome, WindowState};
 use crate::error::{Error, Result};
+use crate::export;
 use crate::state::{AppState, FlushReply};
 use crate::windows::{self, note_id_from_label, notify_list, notify_notes_changed, now_ms, TABS_LABEL};
 use serde::Serialize;
@@ -154,6 +155,35 @@ pub async fn restore_note(app: AppHandle, state: State<'_, AppState>, id: String
 }
 
 /// 휴지통의 메모를 영구 삭제한다. 확인 창에서 삭제를 고른 경우에만 지우고 `true`를 돌려준다.
+/// 내보낸 결과. 화면에 알린다.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportResult {
+    pub folder: String,
+    pub written: usize,
+    pub failed: usize,
+}
+
+/// 모든 메모를 글자 파일로 내보낸다. 폴더를 고르지 않았으면 `None`이다.
+#[tauri::command]
+pub async fn export_notes(window: WebviewWindow, state: State<'_, AppState>) -> Result<Option<ExportResult>> {
+    let picked = window
+        .dialog()
+        .file()
+        .set_title("메모를 내보낼 폴더")
+        .set_parent(&window)
+        .blocking_pick_folder();
+    let Some(picked) = picked else { return Ok(None) };
+    let parent = picked.into_path().map_err(|_| Error::InvalidInput("고른 폴더의 경로를 읽을 수 없습니다"))?;
+    let notes = db::all_notes(&state.db())?;
+    let report = export::export(&notes, &parent, crate::platform::local_time(now_ms()))?;
+    Ok(Some(ExportResult {
+        folder: report.folder.display().to_string(),
+        written: report.written,
+        failed: report.failed,
+    }))
+}
+
 #[tauri::command]
 pub async fn purge_note(
     window: WebviewWindow,
