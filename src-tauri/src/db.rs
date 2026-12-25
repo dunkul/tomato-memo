@@ -125,12 +125,29 @@ fn read_window(row: &rusqlite::Row<'_>) -> rusqlite::Result<WindowState> {
     })
 }
 
+/// 새 메모의 색. 가장 최근에 만든 메모의 다음 색이다. 처음 만드는 메모는 노랑이다.
+fn next_color(tx: &Transaction<'_>) -> Result<&'static str> {
+    let last: Option<String> = tx
+        .query_row(
+            "SELECT color FROM notes ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(match last.and_then(|c| COLORS.iter().position(|&known| known == c)) {
+        Some(i) => COLORS[(i + 1) % COLORS.len()],
+        None => DEFAULT_COLOR,
+    })
+}
+
+/// 새 메모를 만든다. 색은 순서대로 돌아간다(노랑, 초록, 분홍, 보라, 파랑, 회색).
 pub fn create_note(conn: &mut Connection, id: &str, now_ms: i64, win: &WindowState) -> Result<Note> {
     let tx = conn.transaction()?;
+    let color = next_color(&tx)?;
     tx.execute(
         "INSERT INTO notes (id, content, color, revision, created_at, updated_at)
          VALUES (?1, '', ?2, 1, ?3, ?3)",
-        params![id, DEFAULT_COLOR, now_ms],
+        params![id, color, now_ms],
     )?;
     insert_window(&tx, id, win)?;
     tx.commit()?;
@@ -621,6 +638,36 @@ mod tests {
         assert_eq!(note.created_at, 1000);
         assert_eq!(note.updated_at, 1000);
         assert_eq!(get_window(&db.conn, "a").unwrap().unwrap(), win());
+    }
+
+    #[test]
+    fn new_notes_cycle_through_colors() {
+        let mut db = TestDb::new();
+        let colors: Vec<String> = (0..8)
+            .map(|i| create_note(&mut db.conn, &format!("n{i}"), 100 + i, &win()).unwrap().color)
+            .collect();
+        assert_eq!(
+            colors,
+            ["yellow", "green", "pink", "purple", "blue", "gray", "yellow", "green"]
+        );
+    }
+
+    #[test]
+    fn next_color_follows_last_created_even_if_recolored_or_trashed() {
+        let mut db = TestDb::new();
+        create_note(&mut db.conn, "a", 1, &win()).unwrap();
+        set_color(&db.conn, "a", "blue", 2).unwrap();
+        save_content(&db.conn, "a", "내용", 3).unwrap();
+        trash_note(&mut db.conn, "a", 4).unwrap();
+        assert_eq!(create_note(&mut db.conn, "b", 5, &win()).unwrap().color, "gray");
+    }
+
+    #[test]
+    fn create_note_keeps_always_on_top_from_window_state() {
+        let mut db = TestDb::new();
+        let pinned = WindowState { always_on_top: true, ..win() };
+        create_note(&mut db.conn, "a", 1, &pinned).unwrap();
+        assert!(get_window(&db.conn, "a").unwrap().unwrap().always_on_top);
     }
 
     #[test]

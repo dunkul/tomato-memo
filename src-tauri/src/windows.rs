@@ -130,6 +130,7 @@ pub async fn open_note_window(app: &AppHandle, id: &str, win: &WindowState, focu
     // 배율이 다른 모니터로 옮겨진 경우에도 크기가 그대로 되게 한다.
     window.set_position(PhysicalPosition::new(x, y))?;
     window.set_size(LogicalSize::new(win.width, shown_height))?;
+    crate::platform::attach_magnet(&window);
 
     show_later_if_not_ready(&window);
     Ok(())
@@ -217,7 +218,9 @@ pub fn show_when_ready(window: &WebviewWindow, state: &AppState) -> Result<()> {
     Ok(())
 }
 
-/// 새 메모를 만들고 띄운다. `near`가 있으면 그 창에서 조금 비켜난 곳에 둔다.
+/// 새 메모를 만들고 띄운다. `near`가 있으면 그 창에서 조금 비켜난 곳에 두고,
+/// 그 메모가 항상 위면 새 메모도 항상 위로 만든다. 그래야 새 메모가 그 메모 뒤에 숨지 않는다.
+/// 색은 db::create_note가 순서대로 정한다.
 pub async fn create_note(app: &AppHandle, near: Option<&WebviewWindow>) -> Result<()> {
     let (monitors, primary) = monitor_areas(app);
     let occupied: Vec<(i32, i32)> = app
@@ -259,21 +262,26 @@ pub async fn create_note(app: &AppHandle, near: Option<&WebviewWindow>) -> Resul
         }
     }
 
-    let win = WindowState {
-        x: position.0,
-        y: position.1,
-        width: geometry::DEFAULT_WIDTH,
-        height: geometry::DEFAULT_HEIGHT,
-        is_visible: true,
-        is_collapsed: false,
-        always_on_top: false,
-    };
     let id = uuid::Uuid::now_v7().to_string();
-    {
+    let win = {
         let state = app.state::<AppState>();
         let mut conn = state.db();
+        let always_on_top = match near.and_then(|w| note_id_from_label(w.label())) {
+            Some(near_id) => db::get_window(&conn, near_id)?.is_some_and(|w| w.always_on_top),
+            None => false,
+        };
+        let win = WindowState {
+            x: position.0,
+            y: position.1,
+            width: geometry::DEFAULT_WIDTH,
+            height: geometry::DEFAULT_HEIGHT,
+            is_visible: true,
+            is_collapsed: false,
+            always_on_top,
+        };
         db::create_note(&mut conn, &id, now_ms(), &win)?;
-    }
+        win
+    };
     notify_notes_changed(app);
     open_note_window(app, &id, &win, true).await
 }

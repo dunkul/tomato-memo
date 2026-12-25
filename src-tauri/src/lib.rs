@@ -3,6 +3,7 @@ mod commands;
 mod db;
 mod error;
 mod geometry;
+mod platform;
 mod state;
 mod tray;
 mod windows;

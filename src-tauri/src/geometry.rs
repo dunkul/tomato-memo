@@ -24,10 +24,10 @@ pub struct Rect {
 }
 
 impl Rect {
-    fn right(&self) -> i32 {
+    pub fn right(&self) -> i32 {
         self.x + self.width
     }
-    fn bottom(&self) -> i32 {
+    pub fn bottom(&self) -> i32 {
         self.y + self.height
     }
     fn intersection(&self, other: &Rect) -> Option<Rect> {
@@ -111,6 +111,52 @@ pub fn centered(width: f64, height: f64, monitor: &MonitorArea) -> (i32, i32) {
 pub fn offset_from(x: i32, y: i32, scale: f64, steps: i32) -> (i32, i32) {
     let d = to_physical(NEW_NOTE_OFFSET, scale) * steps;
     (x + d, y + d)
+}
+
+/// 자석 정렬이 붙기 시작하는 거리(논리 픽셀).
+pub const SNAP_DISTANCE: f64 = 12.0;
+
+pub fn snap_threshold(scale: f64) -> i32 {
+    to_physical(SNAP_DISTANCE, scale)
+}
+
+/// 자석 정렬. 끌고 있는 창을 가까운 다른 메모의 가장자리에 맞추는 이동량을 돌려준다.
+/// 좌우는 세로로 겹치거나 가까운 메모에만, 위아래는 가로로 겹치거나 가까운 메모에만 붙는다.
+/// 옆에 붙이는 것(내 오른쪽 = 남의 왼쪽)과 줄 맞추기(내 왼쪽 = 남의 왼쪽)를 모두 본다.
+/// 모든 사각형은 화면에 보이는 테두리 기준 물리 픽셀이다.
+pub fn snap_offset(moving: &Rect, others: &[Rect], threshold: i32) -> (i32, i32) {
+    fn consider(best: &mut Option<i32>, d: i32, threshold: i32) {
+        if d.abs() <= threshold && best.is_none_or(|b| d.abs() < b.abs()) {
+            *best = Some(d);
+        }
+    }
+    let mut dx = None;
+    let mut dy = None;
+    for o in others {
+        let near_vertically = moving.y < o.bottom() + threshold && o.y < moving.bottom() + threshold;
+        let near_horizontally = moving.x < o.right() + threshold && o.x < moving.right() + threshold;
+        if near_vertically {
+            for d in [
+                o.right() - moving.x,
+                o.x - moving.right(),
+                o.x - moving.x,
+                o.right() - moving.right(),
+            ] {
+                consider(&mut dx, d, threshold);
+            }
+        }
+        if near_horizontally {
+            for d in [
+                o.bottom() - moving.y,
+                o.y - moving.bottom(),
+                o.y - moving.y,
+                o.bottom() - moving.bottom(),
+            ] {
+                consider(&mut dy, d, threshold);
+            }
+        }
+    }
+    (dx.unwrap_or(0), dy.unwrap_or(0))
 }
 
 /// 창 이벤트로 받은 위치와 크기 중 저장할 값.
@@ -274,6 +320,62 @@ mod tests {
         assert_eq!(bounds_to_store(0, 0, 260, 32, 1.0, false).unwrap().height, None);
         // 펼친 크기는 저장한다.
         assert_eq!(bounds_to_store(0, 0, 260, 120, 1.0, false).unwrap().height, Some(120.0));
+    }
+
+    fn rect(x: i32, y: i32, width: i32, height: i32) -> Rect {
+        Rect { x, y, width, height }
+    }
+
+    #[test]
+    fn snaps_beside_another_note_and_aligns_tops() {
+        let other = rect(0, 0, 260, 240);
+        // 오른쪽에 8px 떨어져 있고 위쪽이 10px 어긋남
+        let moving = rect(268, 10, 260, 240);
+        assert_eq!(snap_offset(&moving, &[other], 12), (-8, -10));
+    }
+
+    #[test]
+    fn snaps_to_left_side_of_another_note() {
+        let other = rect(500, 100, 260, 240);
+        let moving = rect(500 - 260 - 5, 300, 260, 240);
+        assert_eq!(snap_offset(&moving, &[other], 12).0, 5);
+    }
+
+    #[test]
+    fn snaps_below_another_note_and_aligns_left_edges() {
+        let other = rect(100, 100, 260, 240);
+        let moving = rect(106, 100 + 240 + 7, 260, 120);
+        assert_eq!(snap_offset(&moving, &[other], 12), (-6, -7));
+    }
+
+    #[test]
+    fn far_notes_do_not_snap() {
+        let other = rect(0, 0, 260, 240);
+        assert_eq!(snap_offset(&rect(300, 0, 260, 240), &[other], 12), (0, 0));
+        // 좌우 가장자리는 가깝지만 세로로 멀리 떨어진 메모에는 붙지 않는다.
+        assert_eq!(snap_offset(&rect(262, 600, 260, 240), &[other], 12), (0, 0));
+    }
+
+    #[test]
+    fn threshold_is_inclusive_and_nearest_edge_wins() {
+        let a = rect(0, 0, 100, 100);
+        let b = rect(0, 200, 100, 100);
+        assert_eq!(snap_offset(&rect(112, 0, 50, 50), &[a], 12).0, -12);
+        assert_eq!(snap_offset(&rect(113, 0, 50, 50), &[a], 12).0, 0);
+        // a의 아래(100)에서 3px, b의 위(200)에서 2px 떨어져 있으면 더 가까운 b에 붙는다.
+        let between = rect(0, 103, 100, 95);
+        assert_eq!(snap_offset(&between, &[a, b], 12).1, 2);
+    }
+
+    #[test]
+    fn no_other_notes_means_no_snap() {
+        assert_eq!(snap_offset(&rect(5, 5, 100, 100), &[], 12), (0, 0));
+    }
+
+    #[test]
+    fn snap_threshold_scales_with_monitor() {
+        assert_eq!(snap_threshold(1.0), 12);
+        assert_eq!(snap_threshold(1.5), 18);
     }
 
     #[test]
