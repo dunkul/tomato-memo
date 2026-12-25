@@ -152,6 +152,7 @@ onMounted(async () => {
   }
 
   window.addEventListener("blur", onBlur);
+  window.addEventListener("keydown", onShortcut, true);
   try {
     unlisteners.push(
       await api.onNotesChanged(() => {
@@ -206,6 +207,7 @@ onBeforeUnmount(() => {
   unlisteners.forEach((off) => off());
   window.clearTimeout(reloadTimer);
   window.removeEventListener("blur", onBlur);
+  window.removeEventListener("keydown", onShortcut, true);
 });
 
 function onChange(value: string) {
@@ -273,6 +275,32 @@ async function onMenu(action: TabsMenuAction) {
 function onTabContextMenu(e: MouseEvent, id: string) {
   e.preventDefault();
   api.tabsMenu(id).catch((err) => showError(`메뉴를 열지 못했습니다. ${err}`));
+}
+
+// 단축키로 바꿀 탭. 빠르게 여러 번 누르면 아직 열리지 않은 탭에서 이어서 센다.
+let shortcutTarget: string | null = null;
+
+/** Ctrl+Tab, Ctrl+PageDown은 다음 탭, Ctrl+Shift+Tab, Ctrl+PageUp은 이전 탭. 끝에서는 반대쪽 끝으로 간다. */
+function onShortcut(e: KeyboardEvent) {
+  if (!e.ctrlKey || e.altKey || e.metaKey) return;
+  let step = 0;
+  if (e.key === "Tab") step = e.shiftKey ? -1 : 1;
+  else if (e.key === "PageDown" && !e.shiftKey) step = 1;
+  else if (e.key === "PageUp" && !e.shiftKey) step = -1;
+  if (step === 0) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (tabs.value.length === 0) return;
+  const from = shortcutTarget ?? selectedId.value;
+  const index = tabs.value.findIndex((t) => t.id === from);
+  const next = tabs.value[(Math.max(index, 0) + step + tabs.value.length) % tabs.value.length];
+  shortcutTarget = next.id;
+  // 조합 중인 한글을 먼저 확정해서 지금 메모에 넣는다. 잠근 뒤에 확정되면 그 글자가 버려진다.
+  void (editor?.endComposition() ?? Promise.resolve()).then(() =>
+    withLock(() => openTab(next.id)).finally(() => {
+      if (shortcutTarget === next.id) shortcutTarget = null;
+    }),
+  );
 }
 
 /** 좌우 화살표로 탭을 옮긴다. */
@@ -373,8 +401,9 @@ function closeWindow() {
   border-bottom: 1px solid var(--line);
 }
 
+/* 탭이 적으면 `+`가 마지막 탭 바로 옆에 오고, 많으면 탭 줄이 줄어들어 `+`가 오른쪽 끝에 남는다. */
 .strip {
-  flex: 1;
+  flex: 0 1 auto;
   min-width: 0;
   display: flex;
   gap: 2px;

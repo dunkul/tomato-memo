@@ -423,7 +423,7 @@ pub fn create_tab_note(app: &AppHandle) -> Result<String> {
     Ok(id)
 }
 
-/// 새 메모를 DB에 만든다. `near`가 있으면 그 창에서 조금 비켜난 곳에 두고,
+/// 새 메모를 DB에 만든다. `near`가 있으면 그 창에서 조금 비켜난 곳에 그 창과 같은 너비로 두고,
 /// 그 메모가 항상 위면 새 메모도 항상 위로 만든다. 그래야 새 메모가 그 메모 뒤에 숨지 않는다.
 /// 색은 db::create_note가 순서대로 정한다.
 /// 탭 창으로 볼 때 만든 메모도 바탕화면 자리를 받아 둔다. 포스트잇으로 돌아오면 그 자리에 뜬다.
@@ -452,6 +452,12 @@ fn create_note_record(app: &AppHandle, near: Option<&WebviewWindow>) -> Result<(
         }
     };
 
+    // 높이는 기본 높이다. 너비만 누른 메모를 따른다.
+    let width = near
+        .filter(|w| note_id_from_label(w.label()).is_some())
+        .and_then(|w| Some(geometry::new_note_width(w.inner_size().ok()?.width, w.scale_factor().ok()?)))
+        .unwrap_or(geometry::DEFAULT_WIDTH);
+
     // 이미 같은 자리에 창이 있으면 한 칸씩 더 비켜난다.
     let first_step = if near.is_some() { 1 } else { 0 };
     let mut position = (base_x, base_y);
@@ -460,7 +466,7 @@ fn create_note_record(app: &AppHandle, near: Option<&WebviewWindow>) -> Result<(
         position = geometry::ensure_visible(
             x,
             y,
-            geometry::DEFAULT_WIDTH,
+            width,
             geometry::DEFAULT_HEIGHT,
             &monitors,
             &primary,
@@ -484,7 +490,7 @@ fn create_note_record(app: &AppHandle, near: Option<&WebviewWindow>) -> Result<(
         let win = WindowState {
             x: position.0,
             y: position.1,
-            width: geometry::DEFAULT_WIDTH,
+            width,
             height: geometry::DEFAULT_HEIGHT,
             is_visible: true,
             is_collapsed: false,

@@ -226,6 +226,15 @@ pub fn bounds_to_store(
     Some(StoredBounds { x, y, width, height })
 }
 
+/// `+`로 만드는 새 메모의 너비(논리 픽셀). 누른 메모와 같은 너비로 하고, 읽을 수 없으면 기본 너비다.
+/// 저장하는 크기와 같이 정수로 반올림한다.
+pub fn new_note_width(physical_width: u32, scale: f64) -> f64 {
+    if physical_width == 0 || !(scale.is_finite() && scale > 0.0) {
+        return DEFAULT_WIDTH;
+    }
+    (physical_width as f64 / scale).round().max(MIN_WIDTH)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,6 +408,16 @@ mod tests {
         assert_eq!(snap_offset(&rect(300, 0, 260, 240), &[other], 12), (0, 0));
         // 좌우 가장자리는 가깝지만 세로로 멀리 떨어진 메모에는 붙지 않는다.
         assert_eq!(snap_offset(&rect(262, 600, 260, 240), &[other], 12), (0, 0));
+    }
+
+    #[test]
+    fn new_note_takes_the_width_of_the_note_it_came_from() {
+        assert_eq!(new_note_width(400, 1.0), 400.0);
+        assert_eq!(new_note_width(601, 1.5), 401.0);
+        assert_eq!(new_note_width(100, 1.0), MIN_WIDTH);
+        assert_eq!(new_note_width(0, 1.0), DEFAULT_WIDTH);
+        assert_eq!(new_note_width(400, 0.0), DEFAULT_WIDTH);
+        assert_eq!(new_note_width(400, f64::NAN), DEFAULT_WIDTH);
     }
 
     #[test]

@@ -24,6 +24,8 @@ export interface RichEditor {
   /** 잠그면 입력과 체크를 받지 않는다. 탭을 바꾸는 동안 쓴다. */
   setLocked(locked: boolean): void;
   focus(): void;
+  /** 한글 조합 중이면 조합을 마치고, 마친 글자가 내용에 들어갈 때까지 기다린다. */
+  endComposition(): Promise<void>;
   destroy(): void;
 }
 
@@ -307,6 +309,16 @@ export function createRichEditor(parent: HTMLElement, options: RichEditorOptions
       locked = next;
     },
     focus: () => view.focus(),
+    endComposition() {
+      if (!view.composing) return Promise.resolve();
+      // 포커스를 빼면 입력기가 조합 중인 글자를 확정한다.
+      view.contentDOM.blur();
+      return new Promise<void>((resolve) => {
+        let tries = 0;
+        const check = () => (!view.composing || ++tries > 30 ? resolve() : window.setTimeout(check, 10));
+        check();
+      });
+    },
     destroy: () => view.destroy(),
   };
 }
