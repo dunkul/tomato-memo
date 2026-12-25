@@ -30,14 +30,17 @@ pub fn run() {
                 .into());
             }
             let data_dir = app.path().app_data_dir()?;
-            let conn = db::open(&data_dir.join(DB_FILE), &data_dir.join(BACKUP_DIR), windows::now_ms())?;
+            let backup_dir = data_dir.join(BACKUP_DIR);
+            let conn = db::open(&data_dir.join(DB_FILE), &backup_dir, windows::now_ms())?;
             match db::purge_expired(&conn, windows::now_ms()) {
                 Ok(0) => {}
                 Ok(n) => eprintln!("휴지통에서 30일 지난 메모 {n}개를 정리했습니다"),
                 Err(e) => eprintln!("휴지통을 정리하지 못했습니다: {e}"),
             }
             let view_mode = db::view_mode(&conn)?;
-            app.manage(AppState::new(conn, view_mode));
+            app.manage(AppState::new(conn, view_mode, backup_dir));
+            // 창을 띄우기 전에 오늘 백업을 만든다. 오늘 것이 이미 있으면 바로 넘어간다.
+            app.state::<AppState>().backup_if_due();
             tray::create(app.handle())?;
 
             let handle = app.handle().clone();

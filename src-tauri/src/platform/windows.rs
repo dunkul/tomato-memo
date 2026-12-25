@@ -127,3 +127,54 @@ pub fn show_error_box(title: &str, message: &str) {
         MessageBoxW(None, PCWSTR(text.as_ptr()), PCWSTR(caption.as_ptr()), MB_OK | MB_ICONERROR);
     }
 }
+
+/// 이 컴퓨터 시간대의 시각. 서머타임도 따른다.
+pub fn local_time(unix_ms: i64) -> Option<crate::backup::LocalTime> {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    // FILETIME은 1601년부터 센 100나노초다.
+    let ticks = u64::try_from(unix_ms).ok()?.checked_mul(10_000)?.checked_add(116_444_736_000_000_000)?;
+    let file_time = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    unsafe {
+        FileTimeToSystemTime(&file_time, &mut utc).ok()?;
+        SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
+    }
+    Some(crate::backup::LocalTime {
+        year: local.wYear,
+        month: local.wMonth as u8,
+        day: local.wDay as u8,
+        hour: local.wHour as u8,
+        minute: local.wMinute as u8,
+        second: local.wSecond as u8,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backup::LocalTime;
+
+    /// 하루 안의 분. 날짜가 넘어가도 비교할 수 있게 날짜도 센다.
+    fn minutes(t: &LocalTime) -> i64 {
+        i64::from(t.day) * 24 * 60 + i64::from(t.hour) * 60 + i64::from(t.minute)
+    }
+
+    #[test]
+    fn local_time_is_utc_plus_a_time_zone_offset() {
+        // 2026-12-25 09:30:05 UTC. 월 중간이라 시간대만큼 옮겨도 같은 달이다.
+        let ms = 1_798_191_005_000;
+        let local = local_time(ms).expect("이 컴퓨터 시간대를 읽어야 한다");
+        let utc = LocalTime::utc(ms);
+        assert_eq!((local.year, local.month, local.second), (utc.year, utc.month, utc.second));
+        let offset = minutes(&local) - minutes(&utc);
+        assert!(offset.abs() <= 14 * 60, "시간대 차이는 14시간 안이다: {offset}분");
+        assert_eq!(offset % 15, 0, "시간대 차이는 15분 단위다: {offset}분");
+    }
+
+    #[test]
+    fn local_time_refuses_times_before_1970() {
+        assert_eq!(local_time(-1), None);
+    }
+}

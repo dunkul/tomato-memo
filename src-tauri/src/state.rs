@@ -3,13 +3,17 @@
 use crate::db::{self, ViewMode};
 use crate::geometry::StoredBounds;
 use rusqlite::Connection;
+use crate::backup;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 /// 창을 끄는 동안 이벤트가 여러 번 오므로 잠시 모았다가 한 번에 저장한다.
 const BOUNDS_SAVE_DELAY: Duration = Duration::from_millis(400);
+/// 자동 백업에 실패하면 이만큼 지난 뒤 저장할 때 다시 시도한다.
+const BACKUP_RETRY_MS: i64 = 10 * 60 * 1000;
 
 pub struct AppState {
     db: Arc<Mutex<Connection>>,
@@ -27,6 +31,17 @@ pub struct AppState {
     view_mode: Mutex<ViewMode>,
     /// 보기 방식을 바꾸는 중. 한 번에 하나만 바꾼다.
     pub switching: Mutex<bool>,
+    backup_dir: PathBuf,
+    backup_check: Mutex<BackupCheck>,
+}
+
+/// 저장할 때마다 백업 폴더를 읽지 않도록 오늘 백업했는지를 기억한다.
+#[derive(Default)]
+struct BackupCheck {
+    /// 자동 백업이 있는 날("2026-12-25").
+    done_day: Option<String>,
+    /// 실패한 뒤 다시 시도할 시각.
+    retry_at_ms: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -47,7 +62,7 @@ pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl AppState {
-    pub fn new(conn: Connection, view_mode: ViewMode) -> Self {
+    pub fn new(conn: Connection, view_mode: ViewMode, backup_dir: PathBuf) -> Self {
         let db = Arc::new(Mutex::new(conn));
         let (tx, rx) = mpsc::channel::<BoundsMessage>();
         let writer_db = db.clone();
@@ -65,6 +80,36 @@ impl AppState {
             quitting: Mutex::new(false),
             view_mode: Mutex::new(view_mode),
             switching: Mutex::new(false),
+            backup_dir,
+            backup_check: Mutex::new(BackupCheck::default()),
+        }
+    }
+
+    /// 오늘 자동 백업이 없으면 만든다. 앱을 시작할 때와 메모를 저장한 뒤 부른다.
+    /// 백업에 실패해도 메모 저장에는 영향이 없다.
+    pub fn backup_if_due(&self) {
+        let now_ms = crate::windows::now_ms();
+        let now = crate::platform::local_time(now_ms);
+        let today = now.day_key();
+        {
+            let check = lock(&self.backup_check);
+            if check.done_day.as_deref() == Some(today.as_str()) || now_ms < check.retry_at_ms {
+                return;
+            }
+        }
+        let result = backup::daily(&self.db(), &self.backup_dir, now);
+        let mut check = lock(&self.backup_check);
+        match result {
+            Ok(backup::Daily::Created(_)) => {
+                eprintln!("자동 백업을 만들었습니다 ({today})");
+                check.done_day = Some(today);
+            }
+            Ok(backup::Daily::AlreadyDone) => check.done_day = Some(today),
+            Ok(backup::Daily::NothingToSave) => {}
+            Err(e) => {
+                eprintln!("자동 백업을 만들지 못했습니다: {e}");
+                check.retry_at_ms = now_ms + BACKUP_RETRY_MS;
+            }
         }
     }
 
@@ -229,7 +274,8 @@ mod tests {
             always_on_top: false,
         };
         db::create_note(&mut conn, "a", 1, &win).unwrap();
-        (dir, AppState::new(conn, ViewMode::Sticky))
+        let backups = dir.path().join("b");
+        (dir, AppState::new(conn, ViewMode::Sticky, backups))
     }
 
     fn bounds(x: i32, height: Option<f64>) -> StoredBounds {
@@ -254,6 +300,17 @@ mod tests {
         std::thread::sleep(BOUNDS_SAVE_DELAY * 3);
         let w = db::get_window(&state.db(), "a").unwrap().unwrap();
         assert_eq!((w.x, w.height), (9, 250.0));
+    }
+
+    #[test]
+    fn backs_up_once_and_remembers_it() {
+        let (dir, state) = state_with_note();
+        state.backup_if_due();
+        assert_eq!(backup::list(&dir.path().join("b")).unwrap().len(), 1);
+        // 오늘 것은 기억하므로 폴더를 다시 읽지 않고, 지워도 다시 만들지 않는다.
+        std::fs::remove_file(&backup::list(&dir.path().join("b")).unwrap()[0]).unwrap();
+        state.backup_if_due();
+        assert!(backup::list(&dir.path().join("b")).unwrap().is_empty());
     }
 
     #[test]

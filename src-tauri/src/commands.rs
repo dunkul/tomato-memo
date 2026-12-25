@@ -47,6 +47,8 @@ pub async fn save_content(
     let id = note_id(&window)?;
     let revision = db::save_content(&state.db(), &id, &content, now_ms())?;
     notify_notes_changed(window.app_handle());
+    // 날짜가 바뀐 뒤 처음 저장하면 백업한다.
+    state.backup_if_due();
     Ok(revision)
 }
 
@@ -230,6 +232,8 @@ pub async fn tabs_save(
     ensure_tabs(&window)?;
     let revision = db::save_content(&state.db(), &id, &content, now_ms())?;
     notify_list(window.app_handle());
+    // 날짜가 바뀐 뒤 처음 저장하면 백업한다.
+    state.backup_if_due();
     Ok(revision)
 }
 
