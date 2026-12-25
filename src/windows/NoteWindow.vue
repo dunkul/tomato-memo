@@ -12,7 +12,8 @@ const pinned = ref(false);
 const collapsed = ref(false);
 const title = ref("새 메모");
 const ready = ref(false);
-const hiding = ref(false);
+/** 숨기거나 휴지통으로 보내는 중. 이때는 입력을 막는다. */
+const closing = ref(false);
 const pickerOpen = ref(false);
 const failing = ref(false);
 const message = ref<string | null>(null);
@@ -31,7 +32,11 @@ onMounted(async () => {
     pinned.value = view.window.alwaysOnTop;
     collapsed.value = view.window.isCollapsed;
     title.value = titleOf(view.note.content);
-    if (textarea.value) textarea.value.value = view.note.content;
+    if (textarea.value) {
+      textarea.value.value = view.note.content;
+      // 포커스를 주면 커서가 있는 곳으로 스크롤된다. 처음부터 보이게 커서를 맨 앞에 둔다.
+      textarea.value.setSelectionRange(0, 0);
+    }
     saver = new AutoSaver(
       view.note.content,
       (content) => api.saveContent(content),
@@ -49,7 +54,12 @@ onMounted(async () => {
   try {
     unlisteners.push(
       await api.onHideRequest((target) => {
-        if (target === null || target === label) void hide();
+        if (target === null || target === label) void close("hide");
+      }),
+    );
+    unlisteners.push(
+      await api.onDeleteRequest((target) => {
+        if (target === label) void close("trash");
       }),
     );
     unlisteners.push(
@@ -69,7 +79,7 @@ onMounted(async () => {
 
   // 위에서 무엇이 실패해도 창은 보여야 한다.
   try {
-    await api.noteReady();
+    await api.windowReady();
   } catch (e) {
     showError(`창을 띄우지 못했습니다. ${e}`);
   }
@@ -97,18 +107,13 @@ function onKeyDown(e: KeyboardEvent) {
   if (e.key === "Escape" && pickerOpen.value) {
     pickerOpen.value = false;
     e.preventDefault();
-    return;
-  }
-  // 새로고침과 인쇄는 메모 창에서 쓸 일이 없고, 새로고침은 입력 중인 내용을 날릴 수 있다.
-  const ctrl = e.ctrlKey || e.metaKey;
-  if (e.key === "F5" || (ctrl && (e.key === "r" || e.key === "R" || e.key === "p" || e.key === "P"))) {
-    e.preventDefault();
   }
 }
 
-function onContextMenu(e: MouseEvent) {
-  // 본문에서는 잘라내기·복사·붙여넣기 메뉴를 쓴다. 다른 곳의 웹 메뉴는 막는다.
-  if (!(e.target instanceof HTMLTextAreaElement)) e.preventDefault();
+function onHeaderContextMenu(e: MouseEvent) {
+  e.preventDefault();
+  if (closing.value) return;
+  api.showNoteMenu().catch((err) => showError(`메뉴를 열지 못했습니다. ${err}`));
 }
 
 function onHeaderMouseDown(e: MouseEvent) {
@@ -121,21 +126,23 @@ function onHeaderMouseDown(e: MouseEvent) {
   }
 }
 
-async function hide() {
-  if (hiding.value) return;
-  hiding.value = true;
+/** 저장을 마친 뒤 숨기거나 휴지통으로 보낸다. 저장에 실패하면 창을 닫지 않는다. */
+async function close(how: "hide" | "trash") {
+  if (closing.value) return;
+  closing.value = true;
+  const what = how === "hide" ? "숨기지" : "삭제하지";
   try {
     await saver?.flush();
   } catch {
-    hiding.value = false;
-    showError("저장하지 못해서 숨기지 않았습니다. 다시 시도하는 중입니다.");
+    closing.value = false;
+    showError(`저장하지 못해서 ${what} 않았습니다. 다시 시도하는 중입니다.`);
     return;
   }
   try {
-    await api.hideNote();
+    await (how === "hide" ? api.hideNote() : api.trashNote());
   } catch (e) {
-    hiding.value = false;
-    showError(`숨기지 못했습니다. ${e}`);
+    closing.value = false;
+    showError(`${what} 못했습니다. ${e}`);
   }
 }
 
@@ -182,8 +189,8 @@ async function createNote() {
 </script>
 
 <template>
-  <div class="note" :class="[`color-${color}`, { collapsed }]" @contextmenu="onContextMenu">
-    <header class="header" @mousedown="onHeaderMouseDown">
+  <div class="note" :class="[`color-${color}`, { collapsed }]">
+    <header class="header" @mousedown="onHeaderMouseDown" @contextmenu="onHeaderContextMenu">
       <template v-if="!pickerOpen">
         <button class="icon" title="새 메모" aria-label="새 메모" @click="createNote">
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10" /></svg>
@@ -212,7 +219,7 @@ async function createNote() {
         >
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8h9" /></svg>
         </button>
-        <button class="icon" title="숨기기" aria-label="숨기기" :disabled="hiding" @click="hide">
+        <button class="icon" title="숨기기" aria-label="숨기기" :disabled="closing" @click="close('hide')">
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" /></svg>
         </button>
       </template>
@@ -238,7 +245,7 @@ async function createNote() {
         ref="textarea"
         class="editor"
         spellcheck="false"
-        :readonly="!ready || hiding"
+        :readonly="!ready || closing"
         aria-label="메모 내용"
         @input="onInput"
       />

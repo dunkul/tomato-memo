@@ -1,4 +1,4 @@
-//! 메모 창 만들기, 위치 보정, 창 이벤트.
+//! 메모 창과 목록 창 만들기, 위치 보정, 창 이벤트.
 //! 창을 만드는 함수는 async로 두고 비동기 작업 안에서만 부른다.
 //! Windows에서 동기 명령이나 이벤트 핸들러 안에서 창을 만들면 멈출 수 있다.
 
@@ -8,21 +8,32 @@ use crate::geometry::{self, MonitorArea, Rect};
 use crate::state::AppState;
 use serde::Serialize;
 use std::time::{Duration, Instant};
+use tauri::menu::{Menu, MenuItem};
 use tauri::{
     AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder, Window, WindowEvent,
 };
 
 pub const NOTE_LABEL_PREFIX: &str = "note-";
+pub const LIST_LABEL: &str = "list";
+/// 메모 창 우클릭 메뉴의 "삭제" 항목 id. 뒤에 창 라벨을 붙인다.
+pub const NOTE_DELETE_MENU_PREFIX: &str = "note-delete:";
 const SETTING_INITIALIZED: &str = "initialized";
 
 pub const EVENT_HIDE_REQUEST: &str = "note:hide-request";
+pub const EVENT_DELETE_REQUEST: &str = "note:delete-request";
 pub const EVENT_FLUSH_REQUEST: &str = "note:flush-request";
+pub const EVENT_NOTES_CHANGED: &str = "notes-changed";
 
-/// 숨기라는 요청. `label`이 없으면 모든 메모 창이 대상이다.
+/// 메모 창에 보내는 요청. `label`이 없으면 모든 메모 창이 대상이다.
 #[derive(Debug, Clone, Serialize)]
-pub struct HideRequest {
+pub struct NoteRequest {
     pub label: Option<String>,
+}
+
+/// 메모가 바뀌었다고 목록 창에 알린다. 목록 창이 없으면 아무것도 하지 않는다.
+pub fn notify_notes_changed(app: &AppHandle) {
+    let _ = app.emit_to(LIST_LABEL, EVENT_NOTES_CHANGED, ());
 }
 
 pub fn note_label(id: &str) -> String {
@@ -74,7 +85,7 @@ fn monitor_areas(app: &AppHandle) -> (Vec<MonitorArea>, MonitorArea) {
 }
 
 /// 메모 창을 띄운다. 이미 열려 있으면 보이게 하고 앞으로 가져온다.
-/// 창은 숨긴 채 만들고, 화면이 그려진 뒤 `note_ready`에서 보인다.
+/// 창은 숨긴 채 만들고, 화면이 그려진 뒤 `window_ready`에서 보인다.
 pub async fn open_note_window(app: &AppHandle, id: &str, win: &WindowState, focus: bool) -> Result<()> {
     let label = note_label(id);
     let state = app.state::<AppState>();
@@ -120,7 +131,14 @@ pub async fn open_note_window(app: &AppHandle, id: &str, win: &WindowState, focu
     window.set_position(PhysicalPosition::new(x, y))?;
     window.set_size(LogicalSize::new(win.width, shown_height))?;
 
-    // 화면이 준비 알림을 보내지 못해도 메모가 숨은 채로 남지 않게 한다.
+    show_later_if_not_ready(&window);
+    Ok(())
+}
+
+const READY_FALLBACK: Duration = Duration::from_secs(3);
+
+/// 화면이 준비 알림을 보내지 못해도 창이 숨은 채로 남지 않게 한다.
+fn show_later_if_not_ready(window: &WebviewWindow) {
     let fallback = window.clone();
     std::thread::spawn(move || {
         std::thread::sleep(READY_FALLBACK);
@@ -130,10 +148,65 @@ pub async fn open_note_window(app: &AppHandle, id: &str, win: &WindowState, focu
             let _ = show_when_ready(&fallback, &state);
         }
     });
+}
+
+/// 목록 창을 띄운다. 이미 열려 있으면 앞으로 가져온다.
+pub async fn open_list_window(app: &AppHandle) -> Result<()> {
+    if let Some(existing) = app.get_webview_window(LIST_LABEL) {
+        existing.unminimize()?;
+        existing.show()?;
+        existing.set_focus()?;
+        return Ok(());
+    }
+    let state = app.state::<AppState>();
+    state.request_focus_on_ready(LIST_LABEL);
+    let window = WebviewWindowBuilder::new(app, LIST_LABEL, WebviewUrl::App("index.html".into()))
+        .title("토마토메모")
+        .inner_size(LIST_WIDTH, LIST_HEIGHT)
+        .min_inner_size(LIST_MIN_WIDTH, LIST_MIN_HEIGHT)
+        .center()
+        .maximizable(false)
+        .visible(false)
+        .build()?;
+    show_later_if_not_ready(&window);
     Ok(())
 }
 
-const READY_FALLBACK: Duration = Duration::from_secs(3);
+const LIST_WIDTH: f64 = 380.0;
+const LIST_HEIGHT: f64 = 560.0;
+const LIST_MIN_WIDTH: f64 = 300.0;
+const LIST_MIN_HEIGHT: f64 = 360.0;
+
+/// 목록에서 고른 메모를 바탕화면에 띄우고 앞으로 가져온다. 숨긴 메모도 다시 띄운다.
+pub async fn open_note(app: &AppHandle, id: &str) -> Result<()> {
+    let win = {
+        let state = app.state::<AppState>();
+        let conn = state.db();
+        db::show_note(&conn, id)?
+    };
+    notify_notes_changed(app);
+    open_note_window(app, id, &win, true).await
+}
+
+/// 메모 창 머리줄의 우클릭 메뉴.
+pub fn show_note_menu(window: &WebviewWindow) -> Result<()> {
+    let app = window.app_handle();
+    let delete = MenuItem::with_id(
+        app,
+        format!("{NOTE_DELETE_MENU_PREFIX}{}", window.label()),
+        "삭제",
+        true,
+        None::<&str>,
+    )?;
+    let menu = Menu::with_items(app, &[&delete])?;
+    window.popup_menu(&menu)?;
+    Ok(())
+}
+
+/// 우클릭 메뉴에서 "삭제"를 골랐다. 그 창이 저장을 마친 뒤 스스로 휴지통으로 보낸다.
+pub fn request_delete(app: &AppHandle, label: &str) {
+    let _ = app.emit(EVENT_DELETE_REQUEST, NoteRequest { label: Some(label.to_string()) });
+}
 
 /// 화면이 준비된 창을 보인다.
 pub fn show_when_ready(window: &WebviewWindow, state: &AppState) -> Result<()> {
@@ -201,6 +274,7 @@ pub async fn create_note(app: &AppHandle, near: Option<&WebviewWindow>) -> Resul
         let mut conn = state.db();
         db::create_note(&mut conn, &id, now_ms(), &win)?;
     }
+    notify_notes_changed(app);
     open_note_window(app, &id, &win, true).await
 }
 
@@ -238,6 +312,9 @@ pub async fn show_all(app: &AppHandle) -> Result<()> {
         let mut conn = state.db();
         db::show_all(&mut conn)?
     };
+    if !newly_visible.is_empty() {
+        notify_notes_changed(app);
+    }
     for (id, win) in newly_visible {
         if let Err(e) = open_note_window(app, &id, &win, false).await {
             eprintln!("메모 창을 열 수 없습니다 ({id}): {e}");
@@ -248,7 +325,7 @@ pub async fn show_all(app: &AppHandle) -> Result<()> {
 
 /// 모든 메모 창에 숨기기를 요청한다. 각 창이 저장을 마친 뒤 스스로 숨는다.
 pub fn hide_all(app: &AppHandle) {
-    let _ = app.emit(EVENT_HIDE_REQUEST, HideRequest { label: None });
+    let _ = app.emit(EVENT_HIDE_REQUEST, NoteRequest { label: None });
 }
 
 /// 접기와 펼치기. 접은 상태의 높이는 저장하지 않는다.
@@ -369,7 +446,7 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
         WindowEvent::CloseRequested { api, .. } => {
             // Alt+F4 등. 바로 닫지 않고 화면에 저장 후 숨기기를 맡긴다.
             api.prevent_close();
-            let _ = window.emit(EVENT_HIDE_REQUEST, HideRequest { label: Some(label.to_string()) });
+            let _ = window.emit(EVENT_HIDE_REQUEST, NoteRequest { label: Some(label.to_string()) });
         }
         WindowEvent::Destroyed => state.forget_window(label),
         _ => {}

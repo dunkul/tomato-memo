@@ -8,13 +8,15 @@
     "core:event:allow-unlisten",
     "core:window:allow-start-dragging",
     "allow-get-note",
-    "allow-note-ready",
+    "allow-window-ready",
     "allow-save-content",
     "allow-set-color",
     "allow-set-always-on-top",
     "allow-set-collapsed",
     "allow-hide-note",
     "allow-create-note-near",
-    "allow-flush-done"
+    "allow-flush-done",
+    "allow-trash-note",
+    "allow-show-note-menu"
   ]
 }

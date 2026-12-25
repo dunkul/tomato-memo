@@ -39,27 +39,56 @@ export interface NoteView {
   window: WindowState;
 }
 
+/** 목록 창에 보여줄 요약. 내용 전체는 오지 않는다. */
+export interface NoteSummary {
+  id: string;
+  color: NoteColor;
+  title: string;
+  preview: string;
+  updatedAt: number;
+  deletedAt: number | null;
+  isVisible: boolean;
+}
+
 export type { UnlistenFn };
 
 export const api = {
   currentLabel: (): string => getCurrentWindow().label,
   startDragging: () => getCurrentWindow().startDragging(),
 
+  /** 화면을 다 그렸다는 알림. 이때 창이 보인다. */
+  windowReady: () => invoke<void>("window_ready"),
+
+  // 메모 창
   getNote: () => invoke<NoteView>("get_note"),
-  noteReady: () => invoke<void>("note_ready"),
   saveContent: (content: string) => invoke<number>("save_content", { content }),
   setColor: (color: NoteColor) => invoke<number>("set_color", { color }),
   setAlwaysOnTop: (value: boolean) => invoke<void>("set_always_on_top", { value }),
   setCollapsed: (value: boolean) => invoke<void>("set_collapsed", { value }),
   /** 저장을 마친 뒤 부른다. 성공하면 이 창이 닫힌다. */
   hideNote: () => invoke<void>("hide_note"),
+  /** 저장을 마친 뒤 부른다. 성공하면 이 창이 닫힌다. */
+  trashNote: () => invoke<void>("trash_note"),
+  showNoteMenu: () => invoke<void>("show_note_menu"),
   createNoteNear: () => invoke<void>("create_note_near"),
   flushDone: (requestId: number, ok: boolean) => invoke<void>("flush_done", { requestId, ok }),
 
+  /** 우클릭 메뉴에서 삭제를 골랐다. 저장한 뒤 휴지통으로 보낸다. */
+  onDeleteRequest: (handler: (label: string | null) => void) =>
+    listen<{ label: string | null }>("note:delete-request", (e) => handler(e.payload.label)),
   /** 숨기라는 요청. label이 null이면 모든 메모 창이 대상이다. */
   onHideRequest: (handler: (label: string | null) => void) =>
     listen<{ label: string | null }>("note:hide-request", (e) => handler(e.payload.label)),
   /** 종료 전에 입력 중인 내용을 저장하라는 요청. */
   onFlushRequest: (handler: (requestId: number) => void) =>
     listen<number>("note:flush-request", (e) => handler(e.payload)),
+
+  // 목록 창
+  listNotes: (query: string, trash: boolean) => invoke<NoteSummary[]>("list_notes", { query, trash }),
+  /** 바탕화면에 띄우고 앞으로 가져온다. 숨긴 메모도 다시 띄운다. */
+  openNote: (id: string) => invoke<void>("open_note", { id }),
+  restoreNote: (id: string) => invoke<void>("restore_note", { id }),
+  /** 확인 창을 띄우고, 영구 삭제했으면 true. */
+  purgeNote: (id: string) => invoke<boolean>("purge_note", { id }),
+  onNotesChanged: (handler: () => void) => listen<null>("notes-changed", () => handler()),
 };

@@ -1,12 +1,14 @@
 //! 화면에서 부르는 명령. 메모 창은 자기 라벨로 정해지는 메모만 다룰 수 있다.
+//! 어느 창이 어느 명령을 부를 수 있는지는 capabilities/에서 정한다.
 //! 모든 명령은 async로 두어 메인 스레드를 막지 않는다.
 
-use crate::db::{self, HideOutcome, Note, WindowState};
+use crate::db::{self, HideOutcome, Note, NoteSummary, TrashOutcome, WindowState};
 use crate::error::{Error, Result};
 use crate::state::{AppState, FlushReply};
-use crate::windows::{self, note_id_from_label, now_ms};
+use crate::windows::{self, note_id_from_label, notify_notes_changed, now_ms};
 use serde::Serialize;
-use tauri::{AppHandle, State, WebviewWindow};
+use tauri::{AppHandle, Manager, State, WebviewWindow};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult};
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,9 +32,9 @@ pub async fn get_note(window: WebviewWindow, state: State<'_, AppState>) -> Resu
     Ok(NoteView { note, window })
 }
 
-/// 화면을 다 그렸다는 알림. 이때 창을 보인다.
+/// 화면을 다 그렸다는 알림. 이때 창을 보인다. 메모 창과 목록 창이 함께 쓴다.
 #[tauri::command]
-pub async fn note_ready(window: WebviewWindow, state: State<'_, AppState>) -> Result<()> {
+pub async fn window_ready(window: WebviewWindow, state: State<'_, AppState>) -> Result<()> {
     windows::show_when_ready(&window, &state)
 }
 
@@ -43,7 +45,9 @@ pub async fn save_content(
     content: String,
 ) -> Result<i64> {
     let id = note_id(&window)?;
-    db::save_content(&state.db(), &id, &content, now_ms())
+    let revision = db::save_content(&state.db(), &id, &content, now_ms())?;
+    notify_notes_changed(window.app_handle());
+    Ok(revision)
 }
 
 #[tauri::command]
@@ -53,7 +57,9 @@ pub async fn set_color(
     color: String,
 ) -> Result<i64> {
     let id = note_id(&window)?;
-    db::set_color(&state.db(), &id, &color, now_ms())
+    let revision = db::set_color(&state.db(), &id, &color, now_ms())?;
+    notify_notes_changed(window.app_handle());
+    Ok(revision)
 }
 
 #[tauri::command]
@@ -91,8 +97,86 @@ pub async fn hide_note(window: WebviewWindow, state: State<'_, AppState>) -> Res
     } else {
         state.flush_bounds();
     }
+    notify_notes_changed(window.app_handle());
     window.destroy()?;
     Ok(())
+}
+
+/// 메모를 휴지통으로 보내고 창을 닫는다. 화면은 저장을 마친 뒤에 부른다.
+/// 확인 창은 띄우지 않는다. 내용이 공백뿐이면 휴지통을 거치지 않고 지운다.
+#[tauri::command]
+pub async fn trash_note(window: WebviewWindow, state: State<'_, AppState>) -> Result<()> {
+    let id = note_id(&window)?;
+    // 창 위치를 먼저 저장해야 복원할 때 같은 자리에 뜬다.
+    state.flush_bounds();
+    let outcome = {
+        let mut conn = state.db();
+        db::trash_note(&mut conn, &id, now_ms())?
+    };
+    if outcome == TrashOutcome::Discarded {
+        state.forget_bounds(&id);
+    }
+    notify_notes_changed(window.app_handle());
+    window.destroy()?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn show_note_menu(window: WebviewWindow) -> Result<()> {
+    windows::show_note_menu(&window)
+}
+
+#[tauri::command]
+pub async fn list_notes(
+    state: State<'_, AppState>,
+    query: String,
+    trash: bool,
+) -> Result<Vec<NoteSummary>> {
+    db::list_notes(&state.db(), &query, trash)
+}
+
+#[tauri::command]
+pub async fn open_note(app: AppHandle, id: String) -> Result<()> {
+    windows::open_note(&app, &id).await
+}
+
+/// 휴지통의 메모를 되살린다. 휴지통에 넣기 전에 바탕화면에 있던 메모면 같은 자리에 다시 띄운다.
+#[tauri::command]
+pub async fn restore_note(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<()> {
+    let reopen = db::restore_note(&state.db(), &id)?;
+    notify_notes_changed(&app);
+    if let Some(win) = reopen {
+        windows::open_note_window(&app, &id, &win, false).await?;
+    }
+    Ok(())
+}
+
+/// 휴지통의 메모를 영구 삭제한다. 확인 창에서 삭제를 고른 경우에만 지우고 `true`를 돌려준다.
+#[tauri::command]
+pub async fn purge_note(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<bool> {
+    const PURGE: &str = "영구 삭제";
+    let title = db::trashed_title(&state.db(), &id)?.ok_or(Error::NoteNotFound)?;
+    // 첫 버튼이 기본 버튼이 되므로 "취소"를 앞에 둔다. Enter, Esc, 창 닫기는 모두 취소가 된다.
+    // "영구 삭제" 버튼을 직접 누른 경우에만 지운다.
+    let result = window
+        .dialog()
+        .message(format!("“{title}” 메모를 영구 삭제할까요?\n되돌릴 수 없습니다."))
+        .title(PURGE)
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom("취소".into(), PURGE.into()))
+        .parent(&window)
+        .blocking_show_with_result();
+    let confirmed = matches!(&result, MessageDialogResult::Custom(label) if label == PURGE);
+    if !confirmed {
+        return Ok(false);
+    }
+    db::purge_note(&state.db(), &id)?;
+    notify_notes_changed(window.app_handle());
+    Ok(true)
 }
 
 #[tauri::command]

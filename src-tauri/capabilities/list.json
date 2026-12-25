@@ -1,0 +1,17 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "list-window",
+  "description": "목록 창에 필요한 권한만 연다. 목록에서는 메모를 편집하지 않는다.",
+  "windows": [
+    "list"
+  ],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "allow-window-ready",
+    "allow-list-notes",
+    "allow-open-note",
+    "allow-restore-note",
+    "allow-purge-note"
+  ]
+}

@@ -16,9 +16,9 @@ const BACKUP_DIR: &str = "backups";
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
-        // 중복 실행 방지는 다른 플러그인보다 먼저 등록한다.
-        // 다시 실행했을 때 목록 창을 여는 것은 3단계에서 넣는다.
-        .plugin(tauri_plugin_single_instance::init(|_app, _args, _cwd| {}))
+        // 중복 실행 방지는 다른 플러그인보다 먼저 등록한다. 다시 실행하면 기존 앱의 목록 창을 연다.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| tray::open_list(app)))
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let identifier = &app.config().identifier;
             // 개발 빌드가 실제 메모를 건드리지 않게 한다.
@@ -30,6 +30,11 @@ pub fn run() {
             }
             let data_dir = app.path().app_data_dir()?;
             let conn = db::open(&data_dir.join(DB_FILE), &data_dir.join(BACKUP_DIR), windows::now_ms())?;
+            match db::purge_expired(&conn, windows::now_ms()) {
+                Ok(0) => {}
+                Ok(n) => eprintln!("휴지통에서 30일 지난 메모 {n}개를 정리했습니다"),
+                Err(e) => eprintln!("휴지통을 정리하지 못했습니다: {e}"),
+            }
             app.manage(AppState::new(conn));
             tray::create(app.handle())?;
 
@@ -42,9 +47,10 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(windows::on_window_event)
+        .on_menu_event(tray::on_menu_event)
         .invoke_handler(tauri::generate_handler![
             commands::get_note,
-            commands::note_ready,
+            commands::window_ready,
             commands::save_content,
             commands::set_color,
             commands::set_always_on_top,
@@ -52,6 +58,12 @@ pub fn run() {
             commands::hide_note,
             commands::create_note_near,
             commands::flush_done,
+            commands::trash_note,
+            commands::show_note_menu,
+            commands::list_notes,
+            commands::open_note,
+            commands::restore_note,
+            commands::purge_note,
         ])
         .build(tauri::generate_context!())
         .expect("토마토메모를 시작할 수 없습니다");

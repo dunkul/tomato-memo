@@ -298,6 +298,180 @@ pub fn show_all(conn: &mut Connection) -> Result<Vec<(String, WindowState)>> {
     Ok(result)
 }
 
+/// 휴지통에 들어간 지 이만큼 지난 메모는 앱을 시작할 때 영구 삭제한다.
+pub const TRASH_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+/// 목록에서 제목과 미리보기를 만들 때 읽는 앞부분의 길이(글자).
+const SUMMARY_SOURCE_CHARS: i64 = 2000;
+const PREVIEW_CHARS: usize = 120;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrashOutcome {
+    Trashed,
+    /// 내용이 공백뿐이라 휴지통을 거치지 않고 지웠다.
+    Discarded,
+}
+
+/// 목록 창에 보여줄 메모 요약. 내용 전체는 보내지 않는다.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteSummary {
+    pub id: String,
+    pub color: String,
+    pub title: String,
+    pub preview: String,
+    pub updated_at: i64,
+    pub deleted_at: Option<i64>,
+    pub is_visible: bool,
+}
+
+/// 비어 있지 않은 첫 줄이 제목이다. 없으면 "새 메모". 화면의 `titleOf`와 같은 규칙이다.
+pub fn title_of(content: &str) -> String {
+    content
+        .split('\n')
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("새 메모")
+        .to_string()
+}
+
+/// 제목 줄 다음 내용을 한 줄로 줄인 미리보기.
+pub fn preview_of(content: &str) -> String {
+    let mut lines = content.split('\n').skip_while(|line| line.trim().is_empty());
+    lines.next(); // 제목 줄
+    let mut preview = String::new();
+    for word in lines.flat_map(str::split_whitespace) {
+        if !preview.is_empty() {
+            preview.push(' ');
+        }
+        preview.push_str(word);
+        if preview.chars().count() >= PREVIEW_CHARS {
+            break;
+        }
+    }
+    preview.chars().take(PREVIEW_CHARS).collect()
+}
+
+/// LIKE 패턴에서 와일드카드로 쓰이는 글자를 그대로 찾도록 바꾼다.
+fn like_pattern(query: &str) -> String {
+    let mut escaped = String::with_capacity(query.len() + 2);
+    escaped.push('%');
+    for c in query.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped.push('%');
+    escaped
+}
+
+/// 목록. `trash`면 휴지통을 삭제일 최신순으로, 아니면 메모를 수정일 최신순으로 돌려준다.
+/// `query`는 제목과 본문에서 찾는다. 영문 대소문자는 구분하지 않는다(SQLite LIKE).
+pub fn list_notes(conn: &Connection, query: &str, trash: bool) -> Result<Vec<NoteSummary>> {
+    let query = query.trim();
+    let sql = format!(
+        "SELECT n.id, n.color, substr(n.content, 1, {SUMMARY_SOURCE_CHARS}) AS head,
+                n.updated_at, n.deleted_at, COALESCE(w.is_visible, 0) AS is_visible
+         FROM notes n LEFT JOIN note_windows w ON w.note_id = n.id
+         WHERE n.deleted_at IS {} NULL
+           AND (?1 = '' OR n.content LIKE ?2 ESCAPE '\\')
+         ORDER BY {} DESC, n.id DESC",
+        if trash { "NOT" } else { "" },
+        if trash { "n.deleted_at" } else { "n.updated_at" },
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let rows = stmt.query_map(params![query, like_pattern(query)], |row| {
+        let head: String = row.get("head")?;
+        Ok(NoteSummary {
+            id: row.get("id")?,
+            color: row.get("color")?,
+            title: title_of(&head),
+            preview: preview_of(&head),
+            updated_at: row.get("updated_at")?,
+            deleted_at: row.get("deleted_at")?,
+            is_visible: row.get("is_visible")?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// 메모를 휴지통으로 보낸다. 내용이 공백뿐이면 휴지통을 거치지 않고 지운다.
+/// 창 상태는 남겨서 복원할 때 같은 자리에 띄운다.
+pub fn trash_note(conn: &mut Connection, id: &str, now_ms: i64) -> Result<TrashOutcome> {
+    let tx = conn.transaction()?;
+    let content: String = tx
+        .query_row(
+            "SELECT content FROM notes WHERE id = ?1 AND deleted_at IS NULL",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(Error::NoteNotFound)?;
+    let outcome = if content.trim().is_empty() {
+        tx.execute("DELETE FROM notes WHERE id = ?1", [id])?;
+        TrashOutcome::Discarded
+    } else {
+        tx.execute("UPDATE notes SET deleted_at = ?2 WHERE id = ?1", params![id, now_ms])?;
+        TrashOutcome::Trashed
+    };
+    tx.commit()?;
+    Ok(outcome)
+}
+
+/// 휴지통의 메모를 되살린다. 내용, 색, 창 상태는 그대로다.
+/// 휴지통에 넣기 전에 보이던 메모면 창 상태를 돌려준다.
+pub fn restore_note(conn: &Connection, id: &str) -> Result<Option<WindowState>> {
+    let changed = conn.execute(
+        "UPDATE notes SET deleted_at = NULL WHERE id = ?1 AND deleted_at IS NOT NULL",
+        [id],
+    )?;
+    if changed == 0 {
+        return Err(Error::NoteNotFound);
+    }
+    Ok(get_window(conn, id)?.filter(|w| w.is_visible))
+}
+
+/// 휴지통의 메모를 영구 삭제한다. 휴지통에 없는 메모는 지우지 않는다.
+pub fn purge_note(conn: &Connection, id: &str) -> Result<()> {
+    let changed = conn.execute(
+        "DELETE FROM notes WHERE id = ?1 AND deleted_at IS NOT NULL",
+        [id],
+    )?;
+    if changed == 0 {
+        return Err(Error::NoteNotFound);
+    }
+    Ok(())
+}
+
+/// 휴지통에 있는 메모의 제목. 영구 삭제 확인 창에 쓴다.
+pub fn trashed_title(conn: &Connection, id: &str) -> Result<Option<String>> {
+    let content: Option<String> = conn
+        .query_row(
+            "SELECT substr(content, 1, ?2) FROM notes WHERE id = ?1 AND deleted_at IS NOT NULL",
+            params![id, SUMMARY_SOURCE_CHARS],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(content.map(|c| title_of(&c)))
+}
+
+/// 휴지통에 들어간 지 30일이 지난 메모를 영구 삭제하고 지운 개수를 돌려준다.
+pub fn purge_expired(conn: &Connection, now_ms: i64) -> Result<usize> {
+    Ok(conn.execute(
+        "DELETE FROM notes WHERE deleted_at IS NOT NULL AND deleted_at <= ?1",
+        [now_ms - TRASH_RETENTION_MS],
+    )?)
+}
+
+/// 숨긴 메모를 보이게 표시하고 창 상태를 돌려준다.
+pub fn show_note(conn: &Connection, id: &str) -> Result<WindowState> {
+    if get_note(conn, id)?.is_none() {
+        return Err(Error::NoteNotFound);
+    }
+    conn.execute("UPDATE note_windows SET is_visible = 1 WHERE note_id = ?1", [id])?;
+    get_window(conn, id)?.ok_or(Error::NoteNotFound)
+}
+
 pub fn get_setting(conn: &Connection, key: &str) -> Result<Option<String>> {
     Ok(conn
         .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0))
@@ -564,6 +738,180 @@ mod tests {
         assert!(list_visible(&db.conn).unwrap().is_empty());
         assert!(get_note(&db.conn, "a").unwrap().is_none());
         assert!(save_content(&db.conn, "a", "x", 6).is_err());
+    }
+
+    fn note_with(db: &mut TestDb, id: &str, content: &str, updated_at: i64) {
+        create_note(&mut db.conn, id, 1, &win()).unwrap();
+        save_content(&db.conn, id, content, updated_at).unwrap();
+    }
+
+    fn ids(list: &[NoteSummary]) -> Vec<&str> {
+        list.iter().map(|n| n.id.as_str()).collect()
+    }
+
+    #[test]
+    fn title_and_preview() {
+        assert_eq!(title_of(""), "새 메모");
+        assert_eq!(title_of(" \n\t\n"), "새 메모");
+        assert_eq!(title_of("\n  장보기  \r\n우유"), "장보기");
+        assert_eq!(preview_of("\n장보기\r\n우유,  달걀\n\n  빵 "), "우유, 달걀 빵");
+        assert_eq!(preview_of("제목만"), "");
+        let long = format!("제목\n{}", "가".repeat(500));
+        assert_eq!(preview_of(&long).chars().count(), PREVIEW_CHARS);
+    }
+
+    #[test]
+    fn list_orders_by_updated_at_and_excludes_trash() {
+        let mut db = TestDb::new();
+        note_with(&mut db, "old", "오래된", 100);
+        note_with(&mut db, "new", "새로운", 300);
+        note_with(&mut db, "mid", "중간", 200);
+        note_with(&mut db, "gone", "지운", 400);
+        trash_note(&mut db.conn, "gone", 500).unwrap();
+
+        let list = list_notes(&db.conn, "", false).unwrap();
+        assert_eq!(ids(&list), ["new", "mid", "old"]);
+        assert_eq!(list[0].title, "새로운");
+        assert!(list[0].is_visible);
+        assert_eq!(ids(&list_notes(&db.conn, "", true).unwrap()), ["gone"]);
+    }
+
+    #[test]
+    fn search_matches_title_and_body_ignoring_english_case() {
+        let mut db = TestDb::new();
+        note_with(&mut db, "a", "Shopping\n우유와 Milk", 1);
+        note_with(&mut db, "b", "회의록\n다음 주 월요일", 2);
+        note_with(&mut db, "c", "100% 완료_보고", 3);
+
+        assert_eq!(ids(&list_notes(&db.conn, "milk", false).unwrap()), ["a"]);
+        assert_eq!(ids(&list_notes(&db.conn, "SHOP", false).unwrap()), ["a"]);
+        assert_eq!(ids(&list_notes(&db.conn, "월요일", false).unwrap()), ["b"]);
+        assert_eq!(ids(&list_notes(&db.conn, "  회의  ", false).unwrap()), ["b"]);
+        assert_eq!(ids(&list_notes(&db.conn, "%", false).unwrap()), ["c"], "%는 글자로 찾는다");
+        assert_eq!(ids(&list_notes(&db.conn, "_", false).unwrap()), ["c"], "_는 글자로 찾는다");
+        assert!(list_notes(&db.conn, "없는말", false).unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_finds_text_beyond_summary_head() {
+        let mut db = TestDb::new();
+        let content = format!("제목\n{}끝에있는말", "가".repeat(5000));
+        note_with(&mut db, "a", &content, 1);
+        assert_eq!(ids(&list_notes(&db.conn, "끝에있는말", false).unwrap()), ["a"]);
+    }
+
+    #[test]
+    fn search_in_trash_only_returns_trash() {
+        let mut db = TestDb::new();
+        note_with(&mut db, "a", "사과", 1);
+        note_with(&mut db, "b", "사과 파이", 2);
+        trash_note(&mut db.conn, "b", 3).unwrap();
+        assert_eq!(ids(&list_notes(&db.conn, "사과", true).unwrap()), ["b"]);
+        assert_eq!(ids(&list_notes(&db.conn, "사과", false).unwrap()), ["a"]);
+    }
+
+    #[test]
+    fn trash_and_restore_keep_content_color_and_position() {
+        let mut db = TestDb::new();
+        note_with(&mut db, "a", "지켜야 할 내용", 10);
+        set_color(&db.conn, "a", "purple", 20).unwrap();
+        update_bounds(&db.conn, "a", -300, 450, 333.0, Some(222.0)).unwrap();
+        let before_note = get_note(&db.conn, "a").unwrap().unwrap();
+        let before_win = get_window(&db.conn, "a").unwrap().unwrap();
+
+        assert_eq!(trash_note(&mut db.conn, "a", 1000).unwrap(), TrashOutcome::Trashed);
+        assert!(get_note(&db.conn, "a").unwrap().is_none());
+        assert!(list_visible(&db.conn).unwrap().is_empty(), "휴지통 메모는 시작할 때 띄우지 않는다");
+        let trashed = &list_notes(&db.conn, "", true).unwrap()[0];
+        assert_eq!(trashed.deleted_at, Some(1000));
+
+        let reopened = restore_note(&db.conn, "a").unwrap();
+        assert_eq!(reopened, Some(before_win), "보이던 메모는 같은 자리에 다시 띄운다");
+        assert_eq!(get_note(&db.conn, "a").unwrap().unwrap(), before_note);
+        assert_eq!(get_window(&db.conn, "a").unwrap().unwrap(), before_win);
+    }
+
+    #[test]
+    fn restoring_hidden_note_does_not_reopen_it() {
+        let mut db = TestDb::new();
+        note_with(&mut db, "a", "숨긴 메모", 1);
+        hide_note(&mut db.conn, "a").unwrap();
+        trash_note(&mut db.conn, "a", 2).unwrap();
+        assert_eq!(restore_note(&db.conn, "a").unwrap(), None);
+        assert!(get_note(&db.conn, "a").unwrap().is_some());
+    }
+
+    #[test]
+    fn trash_discards_blank_note() {
+        let mut db = TestDb::new();
+        note_with(&mut db, "a", " \n ", 1);
+        assert_eq!(trash_note(&mut db.conn, "a", 2).unwrap(), TrashOutcome::Discarded);
+        assert!(list_notes(&db.conn, "", true).unwrap().is_empty());
+        assert!(get_window(&db.conn, "a").unwrap().is_none());
+    }
+
+    #[test]
+    fn restore_and_purge_only_touch_trash() {
+        let mut db = TestDb::new();
+        note_with(&mut db, "live", "살아있는 메모", 1);
+        assert!(matches!(restore_note(&db.conn, "live"), Err(Error::NoteNotFound)));
+        assert!(matches!(purge_note(&db.conn, "live"), Err(Error::NoteNotFound)));
+        assert!(get_note(&db.conn, "live").unwrap().is_some(), "휴지통에 없는 메모는 영구 삭제하지 않는다");
+    }
+
+    #[test]
+    fn purge_removes_note_and_window() {
+        let mut db = TestDb::new();
+        note_with(&mut db, "a", "지울 메모", 1);
+        trash_note(&mut db.conn, "a", 2).unwrap();
+        purge_note(&db.conn, "a").unwrap();
+        assert!(list_notes(&db.conn, "", true).unwrap().is_empty());
+        assert!(get_window(&db.conn, "a").unwrap().is_none());
+    }
+
+    #[test]
+    fn purge_expired_keeps_recent_trash_and_live_notes() {
+        let mut db = TestDb::new();
+        let now = 100 * TRASH_RETENTION_MS;
+        note_with(&mut db, "live", "오래됐지만 휴지통 아님", 1);
+        note_with(&mut db, "old", "31일 전", 1);
+        note_with(&mut db, "edge", "딱 30일 전", 1);
+        note_with(&mut db, "recent", "29일 전", 1);
+        let day = 24 * 60 * 60 * 1000;
+        trash_note(&mut db.conn, "old", now - 31 * day).unwrap();
+        trash_note(&mut db.conn, "edge", now - 30 * day).unwrap();
+        trash_note(&mut db.conn, "recent", now - 29 * day).unwrap();
+
+        assert_eq!(purge_expired(&db.conn, now).unwrap(), 2);
+        assert_eq!(ids(&list_notes(&db.conn, "", true).unwrap()), ["recent"]);
+        assert_eq!(ids(&list_notes(&db.conn, "", false).unwrap()), ["live"]);
+    }
+
+    #[test]
+    fn show_note_marks_hidden_note_visible() {
+        let mut db = TestDb::new();
+        note_with(&mut db, "a", "다시 띄울 메모", 1);
+        hide_note(&mut db.conn, "a").unwrap();
+        assert!(show_note(&db.conn, "a").unwrap().is_visible);
+        assert_eq!(list_visible(&db.conn).unwrap().len(), 1);
+        trash_note(&mut db.conn, "a", 2).unwrap();
+        assert!(show_note(&db.conn, "a").is_err(), "휴지통 메모는 띄우지 않는다");
+    }
+
+    #[test]
+    fn search_over_1000_notes_is_fast() {
+        let mut db = TestDb::new();
+        for i in 0..1000 {
+            let body = format!("메모 {i}\n{}", "장보기 우유 달걀 회의록 ".repeat(40));
+            note_with(&mut db, &format!("n{i:04}"), &body, i);
+        }
+        let started = std::time::Instant::now();
+        for query in ["", "우유", "메모 99", "없는말", "MILK"] {
+            list_notes(&db.conn, query, false).unwrap();
+        }
+        let per_query = started.elapsed() / 5;
+        // 디버그 빌드 기준. 입력할 때마다 부르므로 한 번에 50ms를 넘지 않아야 한다.
+        assert!(per_query.as_millis() < 50, "검색 1회 {per_query:?}");
     }
 
     #[test]
