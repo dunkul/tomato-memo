@@ -103,7 +103,9 @@ pub fn run() {
         RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
         RunEvent::Exit => {
             if let Some(state) = app.try_state::<AppState>() {
+                // 창 위치를 다 쓴 뒤에 WAL을 DB 파일로 옮긴다.
                 state.flush_bounds();
+                state.checkpoint();
             }
         }
         _ => {}

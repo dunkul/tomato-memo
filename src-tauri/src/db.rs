@@ -74,6 +74,15 @@ fn configure(conn: &Connection) -> Result<()> {
 
 /// 복원할 수 있는 백업인지 확인한다. 열 수 있고, 망가지지 않았고, 이 앱이 읽을 수 있는 버전의
 /// 토마토메모 DB여야 한다. 파일을 읽기만 한다.
+/// WAL 파일의 내용을 DB 파일로 모두 옮기고 WAL 파일을 비운다. 앱을 끝낼 때 부른다.
+/// 그러지 않아도 다음에 열 때 SQLite가 합치지만, 사용자가 DB 파일 하나만 복사해도 메모가 빠지지 않게 한다.
+/// 다른 연결이 읽고 있어서 다 옮기지 못하면 `false`다. WAL은 그대로 남으므로 잃는 것은 없다.
+pub fn checkpoint(conn: &Connection) -> Result<bool> {
+    // wal_checkpoint는 (busy, WAL 페이지 수, 옮긴 페이지 수) 한 행을 돌려준다.
+    let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+    Ok(busy == 0)
+}
+
 pub fn check_backup(path: &Path) -> Result<()> {
     let src = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let check: String = src.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
@@ -887,6 +896,29 @@ mod tests {
         restore_from(&mut db.conn, &before, &before_again, &db.dir.path().join("backups"), 60).unwrap();
         assert_eq!(contents(&db.conn), after_changes);
         assert_eq!(view_mode(&db.conn).unwrap(), ViewMode::Sticky);
+    }
+
+    #[test]
+    fn checkpoint_leaves_everything_in_the_db_file() {
+        let mut db = TestDb::new();
+        create_note(&mut db.conn, "a", 10, &win()).unwrap();
+        save_content(&db.conn, "a", "끄기 직전에 쓴 글", 20).unwrap();
+        let wal = db.dir.path().join("memo.db-wal");
+        assert!(std::fs::metadata(&wal).unwrap().len() > 0);
+
+        assert!(checkpoint(&db.conn).unwrap());
+        assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+
+        // DB 파일 하나만 다른 곳에 복사해도 방금 쓴 글이 들어 있다.
+        let copy = db.dir.path().join("copy.db");
+        std::fs::copy(db.dir.path().join("memo.db"), &copy).unwrap();
+        let other = Connection::open(&copy).unwrap();
+        let content: String = other.query_row("SELECT content FROM notes WHERE id = 'a'", [], |r| r.get(0)).unwrap();
+        assert_eq!(content, "끄기 직전에 쓴 글");
+
+        // 끝낸 뒤에도 연결은 그대로 쓸 수 있다.
+        save_content(&db.conn, "a", "다시 고침", 30).unwrap();
+        assert_eq!(get_note(&db.conn, "a").unwrap().unwrap().content, "다시 고침");
     }
 
     #[test]

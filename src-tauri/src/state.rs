@@ -177,6 +177,15 @@ impl AppState {
     }
 
     /// 모아둔 창 위치를 지금 저장하고 끝날 때까지 기다린다.
+    /// 앱을 끝낼 때 WAL의 내용을 DB 파일로 옮긴다. 실패해도 WAL에 남아 있어 잃는 것은 없다.
+    pub fn checkpoint(&self) {
+        match crate::db::checkpoint(&self.db()) {
+            Ok(true) => {}
+            Ok(false) => eprintln!("DB 정리를 다 하지 못했습니다. 다음에 켤 때 마저 합칩니다."),
+            Err(e) => eprintln!("DB 정리에 실패했습니다: {e}"),
+        }
+    }
+
     pub fn flush_bounds(&self) {
         let (done, wait) = mpsc::channel();
         if self.bounds.send(BoundsMessage::Flush { done }).is_ok() {
