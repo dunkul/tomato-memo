@@ -1,0 +1,23 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "tabs-window",
+  "description": "탭 창에 필요한 권한만 연다. 탭 창은 메모 id를 받는 탭 창 전용 명령으로만 메모를 다룬다.",
+  "windows": [
+    "tabs"
+  ],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "allow-window-ready",
+    "allow-flush-done",
+    "allow-tabs-list",
+    "allow-tabs-get-note",
+    "allow-tabs-save",
+    "allow-tabs-select",
+    "allow-tabs-create",
+    "allow-tabs-set-color",
+    "allow-tabs-trash",
+    "allow-tabs-menu",
+    "allow-tabs-close"
+  ]
+}

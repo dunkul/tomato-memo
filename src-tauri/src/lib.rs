@@ -17,8 +17,8 @@ const BACKUP_DIR: &str = "backups";
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
-        // 중복 실행 방지는 다른 플러그인보다 먼저 등록한다. 다시 실행하면 기존 앱의 목록 창을 연다.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| tray::open_list(app)))
+        // 중복 실행 방지는 다른 플러그인보다 먼저 등록한다. 다시 실행하면 기존 앱의 목록 창이나 탭 창을 연다.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| tray::open_main(app)))
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let identifier = &app.config().identifier;
@@ -36,7 +36,8 @@ pub fn run() {
                 Ok(n) => eprintln!("휴지통에서 30일 지난 메모 {n}개를 정리했습니다"),
                 Err(e) => eprintln!("휴지통을 정리하지 못했습니다: {e}"),
             }
-            app.manage(AppState::new(conn));
+            let view_mode = db::view_mode(&conn)?;
+            app.manage(AppState::new(conn, view_mode));
             tray::create(app.handle())?;
 
             let handle = app.handle().clone();
@@ -65,6 +66,15 @@ pub fn run() {
             commands::open_note,
             commands::restore_note,
             commands::purge_note,
+            commands::tabs_list,
+            commands::tabs_get_note,
+            commands::tabs_save,
+            commands::tabs_select,
+            commands::tabs_create,
+            commands::tabs_set_color,
+            commands::tabs_trash,
+            commands::tabs_menu,
+            commands::tabs_close,
         ])
         .build(tauri::generate_context!())
         .expect("토마토메모를 시작할 수 없습니다");

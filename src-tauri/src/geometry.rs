@@ -159,6 +159,37 @@ pub fn snap_offset(moving: &Rect, others: &[Rect], threshold: i32) -> (i32, i32)
     (dx.unwrap_or(0), dy.unwrap_or(0))
 }
 
+pub const TABS_DEFAULT_WIDTH: f64 = 640.0;
+pub const TABS_DEFAULT_HEIGHT: f64 = 480.0;
+pub const TABS_MIN_WIDTH: f64 = 400.0;
+pub const TABS_MIN_HEIGHT: f64 = 300.0;
+
+/// 설정에 저장하는 창 위치와 크기. 위치는 물리 픽셀, 크기는 논리 픽셀이다.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SavedWindow {
+    pub x: i32,
+    pub y: i32,
+    pub width: f64,
+    pub height: f64,
+}
+
+pub fn format_saved_window(w: &SavedWindow) -> String {
+    format!("{},{},{},{}", w.x, w.y, w.width, w.height)
+}
+
+/// 저장된 값을 읽는다. 형식이 틀리면 `None`, 최소 크기보다 작으면 최소 크기로 올린다.
+pub fn parse_saved_window(s: &str, min_width: f64, min_height: f64) -> Option<SavedWindow> {
+    let mut parts = s.split(',').map(str::trim);
+    let x = parts.next()?.parse().ok()?;
+    let y = parts.next()?.parse().ok()?;
+    let width: f64 = parts.next()?.parse().ok()?;
+    let height: f64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !width.is_finite() || !height.is_finite() {
+        return None;
+    }
+    Some(SavedWindow { x, y, width: width.max(min_width), height: height.max(min_height) })
+}
+
 /// 창 이벤트로 받은 위치와 크기 중 저장할 값.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StoredBounds {
@@ -198,6 +229,20 @@ pub fn bounds_to_store(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_window_round_trips_and_rejects_garbage() {
+        let w = SavedWindow { x: -1200, y: 40, width: 700.0, height: 520.0 };
+        let text = format_saved_window(&w);
+        assert_eq!(parse_saved_window(&text, 400.0, 300.0), Some(w));
+        assert_eq!(
+            parse_saved_window("10,20,100,50", 400.0, 300.0),
+            Some(SavedWindow { x: 10, y: 20, width: 400.0, height: 300.0 })
+        );
+        for bad in ["", "1,2,3", "1,2,3,4,5", "a,2,3,4", "1,2,NaN,4", "1,2,inf,4"] {
+            assert_eq!(parse_saved_window(bad, 400.0, 300.0), None, "{bad}");
+        }
+    }
 
     fn monitor(x: i32, y: i32, w: i32, h: i32, scale: f64) -> MonitorArea {
         MonitorArea { work: Rect { x, y, width: w, height: h }, scale }

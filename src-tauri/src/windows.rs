@@ -1,14 +1,14 @@
-//! 메모 창과 목록 창 만들기, 위치 보정, 창 이벤트.
+//! 메모 창, 목록 창, 탭 창 만들기, 위치 보정, 창 이벤트, 보기 방식 바꾸기.
 //! 창을 만드는 함수는 async로 두고 비동기 작업 안에서만 부른다.
 //! Windows에서 동기 명령이나 이벤트 핸들러 안에서 창을 만들면 멈출 수 있다.
 
-use crate::db::{self, WindowState};
+use crate::db::{self, ViewMode, WindowState};
 use crate::error::{Error, Result};
-use crate::geometry::{self, MonitorArea, Rect};
-use crate::state::AppState;
+use crate::geometry::{self, MonitorArea, Rect, SavedWindow};
+use crate::state::{lock, AppState};
 use serde::Serialize;
 use std::time::{Duration, Instant};
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{IsMenuItem, Menu, MenuItem, Submenu};
 use tauri::{
     AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder, Window, WindowEvent,
@@ -16,6 +16,9 @@ use tauri::{
 
 pub const NOTE_LABEL_PREFIX: &str = "note-";
 pub const LIST_LABEL: &str = "list";
+pub const TABS_LABEL: &str = "tabs";
+/// 탭 우클릭 메뉴 항목 id의 앞부분. 뒤에 "color:{색}:{id}" 또는 "delete::{id}"를 붙인다.
+pub const TABS_MENU_PREFIX: &str = "tabs-menu:";
 /// 메모 창 우클릭 메뉴의 "삭제" 항목 id. 뒤에 창 라벨을 붙인다.
 pub const NOTE_DELETE_MENU_PREFIX: &str = "note-delete:";
 const SETTING_INITIALIZED: &str = "initialized";
@@ -24,6 +27,8 @@ pub const EVENT_HIDE_REQUEST: &str = "note:hide-request";
 pub const EVENT_DELETE_REQUEST: &str = "note:delete-request";
 pub const EVENT_FLUSH_REQUEST: &str = "note:flush-request";
 pub const EVENT_NOTES_CHANGED: &str = "notes-changed";
+pub const EVENT_TABS_SELECT: &str = "tabs:select";
+pub const EVENT_TABS_MENU: &str = "tabs:menu";
 
 /// 메모 창에 보내는 요청. `label`이 없으면 모든 메모 창이 대상이다.
 #[derive(Debug, Clone, Serialize)]
@@ -31,9 +36,27 @@ pub struct NoteRequest {
     pub label: Option<String>,
 }
 
-/// 메모가 바뀌었다고 목록 창에 알린다. 목록 창이 없으면 아무것도 하지 않는다.
+/// 탭 우클릭 메뉴에서 고른 것. 탭 창이 처리한다.
+#[derive(Debug, Clone, Serialize)]
+pub struct TabsMenuAction {
+    pub action: &'static str,
+    pub id: String,
+    pub color: Option<String>,
+}
+
+/// 메모가 바뀌었다고 목록 창과 탭 창에 알린다. 창이 없으면 아무것도 하지 않는다.
 pub fn notify_notes_changed(app: &AppHandle) {
+    notify_list(app);
+    let _ = app.emit_to(TABS_LABEL, EVENT_NOTES_CHANGED, ());
+}
+
+/// 목록 창에만 알린다. 탭 창 스스로 바꾼 것은 탭 창이 이미 알고 있다.
+pub fn notify_list(app: &AppHandle) {
     let _ = app.emit_to(LIST_LABEL, EVENT_NOTES_CHANGED, ());
+}
+
+fn view_mode(app: &AppHandle) -> ViewMode {
+    app.state::<AppState>().view_mode()
 }
 
 pub fn note_label(id: &str) -> String {
@@ -87,8 +110,12 @@ fn monitor_areas(app: &AppHandle) -> (Vec<MonitorArea>, MonitorArea) {
 /// 메모 창을 띄운다. 이미 열려 있으면 보이게 하고 앞으로 가져온다.
 /// 창은 숨긴 채 만들고, 화면이 그려진 뒤 `window_ready`에서 보인다.
 pub async fn open_note_window(app: &AppHandle, id: &str, win: &WindowState, focus: bool) -> Result<()> {
-    let label = note_label(id);
     let state = app.state::<AppState>();
+    // 탭 창으로 보는 동안에는 포스트잇 창을 띄우지 않는다. 같은 메모를 두 창에서 고치지 않게 한다.
+    if state.view_mode() == ViewMode::Tabs {
+        return Ok(());
+    }
+    let label = note_label(id);
     if let Some(existing) = app.get_webview_window(&label) {
         existing.unminimize()?;
         existing.show()?;
@@ -173,13 +200,171 @@ pub async fn open_list_window(app: &AppHandle) -> Result<()> {
     Ok(())
 }
 
+/// 탭 창을 띄운다. 이미 열려 있으면 앞으로 가져온다. 위치와 크기는 지난번 그대로다.
+pub async fn open_tabs_window(app: &AppHandle, focus: bool) -> Result<()> {
+    if let Some(existing) = app.get_webview_window(TABS_LABEL) {
+        existing.unminimize()?;
+        existing.show()?;
+        if focus {
+            existing.set_focus()?;
+        }
+        return Ok(());
+    }
+    let state = app.state::<AppState>();
+    let saved = db::get_setting(&state.db(), db::SETTING_TABS_BOUNDS)?.and_then(|s| {
+        geometry::parse_saved_window(&s, geometry::TABS_MIN_WIDTH, geometry::TABS_MIN_HEIGHT)
+    });
+    if focus {
+        state.request_focus_on_ready(TABS_LABEL);
+    }
+    let (width, height) = saved.map_or(
+        (geometry::TABS_DEFAULT_WIDTH, geometry::TABS_DEFAULT_HEIGHT),
+        |w| (w.width, w.height),
+    );
+    let mut builder = WebviewWindowBuilder::new(app, TABS_LABEL, WebviewUrl::App("index.html".into()))
+        .title("토마토메모")
+        .inner_size(width, height)
+        .min_inner_size(geometry::TABS_MIN_WIDTH, geometry::TABS_MIN_HEIGHT)
+        .visible(false)
+        .focused(focus);
+    if saved.is_none() {
+        builder = builder.center();
+    }
+    let window = builder.build()?;
+    if let Some(w) = saved {
+        let (monitors, primary) = monitor_areas(app);
+        let (x, y) = geometry::ensure_visible(w.x, w.y, w.width, w.height, &monitors, &primary);
+        window.set_position(PhysicalPosition::new(x, y))?;
+        window.set_size(LogicalSize::new(w.width, w.height))?;
+    }
+    show_later_if_not_ready(&window);
+    Ok(())
+}
+
+/// 탭 창의 위치와 크기를 저장한다. 창을 닫거나 종료할 때 부른다.
+fn save_tabs_bounds(app: &AppHandle) {
+    let Some(window) = app.get_webview_window(TABS_LABEL) else { return };
+    if window.is_minimized().unwrap_or(false) {
+        return;
+    }
+    let (Ok(pos), Ok(size), Ok(scale)) =
+        (window.outer_position(), window.inner_size(), window.scale_factor())
+    else {
+        return;
+    };
+    let Some(bounds) = geometry::bounds_to_store(pos.x, pos.y, size.width, size.height, scale, false)
+    else {
+        return;
+    };
+    let Some(height) = bounds.height else { return };
+    let saved = SavedWindow { x: bounds.x, y: bounds.y, width: bounds.width, height };
+    let state = app.state::<AppState>();
+    if let Err(e) =
+        db::set_setting(&state.db(), db::SETTING_TABS_BOUNDS, &geometry::format_saved_window(&saved))
+    {
+        eprintln!("탭 창 위치를 저장하지 못했습니다: {e}");
+    }
+}
+
+/// 탭 창에서 이 메모의 탭을 연다. 탭 창이 없으면 띄운다.
+async fn show_tab(app: &AppHandle, id: &str) -> Result<()> {
+    {
+        let state = app.state::<AppState>();
+        db::set_setting(&state.db(), db::SETTING_TABS_SELECTED, id)?;
+    }
+    if app.get_webview_window(TABS_LABEL).is_some() {
+        let _ = app.emit_to(TABS_LABEL, EVENT_TABS_SELECT, id.to_string());
+    }
+    open_tabs_window(app, true).await
+}
+
+/// 탭 창의 `×`. 화면이 저장을 마친 뒤 부른다. 내용이 공백뿐인 메모는 지운다.
+pub fn close_tabs_window(app: &AppHandle) -> Result<()> {
+    save_tabs_bounds(app);
+    discard_blank_notes(app)?;
+    notify_list(app);
+    if let Some(window) = app.get_webview_window(TABS_LABEL) {
+        window.destroy()?;
+    }
+    Ok(())
+}
+
+fn discard_blank_notes(app: &AppHandle) -> Result<()> {
+    let state = app.state::<AppState>();
+    let discarded = {
+        let mut conn = state.db();
+        db::discard_blank_notes(&mut conn)?
+    };
+    for id in &discarded {
+        state.forget_bounds(id);
+    }
+    Ok(())
+}
+
+fn color_name(color: &str) -> &'static str {
+    match color {
+        "yellow" => "노랑",
+        "green" => "초록",
+        "pink" => "분홍",
+        "purple" => "보라",
+        "blue" => "파랑",
+        _ => "회색",
+    }
+}
+
+/// 탭 우클릭 메뉴: 색 바꾸기, 삭제.
+pub fn show_tabs_menu(window: &WebviewWindow, id: &str) -> Result<()> {
+    let app = window.app_handle();
+    let colors = db::COLORS
+        .iter()
+        .map(|c| {
+            MenuItem::with_id(app, format!("{TABS_MENU_PREFIX}color:{c}:{id}"), color_name(c), true, None::<&str>)
+        })
+        .collect::<tauri::Result<Vec<_>>>()?;
+    let color_refs: Vec<&dyn IsMenuItem<tauri::Wry>> =
+        colors.iter().map(|m| m as &dyn IsMenuItem<tauri::Wry>).collect();
+    let color_menu = Submenu::with_items(app, "색 바꾸기", true, &color_refs)?;
+    let delete =
+        MenuItem::with_id(app, format!("{TABS_MENU_PREFIX}delete::{id}"), "삭제", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&color_menu, &delete])?;
+    window.popup_menu(&menu)?;
+    Ok(())
+}
+
+/// 탭 우클릭 메뉴에서 고른 것을 탭 창에 넘긴다. `rest`는 메뉴 id에서 앞부분을 뺀 것이다.
+pub fn handle_tabs_menu(app: &AppHandle, rest: &str) {
+    let mut parts = rest.splitn(3, ':');
+    let (Some(action), Some(color), Some(id)) = (parts.next(), parts.next(), parts.next()) else {
+        return;
+    };
+    let action = match action {
+        "color" if db::COLORS.contains(&color) => "color",
+        "delete" => "delete",
+        _ => return,
+    };
+    let payload = TabsMenuAction {
+        action,
+        id: id.to_string(),
+        color: (!color.is_empty()).then(|| color.to_string()),
+    };
+    let _ = app.emit_to(TABS_LABEL, EVENT_TABS_MENU, payload);
+}
+
 const LIST_WIDTH: f64 = 380.0;
 const LIST_HEIGHT: f64 = 560.0;
 const LIST_MIN_WIDTH: f64 = 300.0;
 const LIST_MIN_HEIGHT: f64 = 360.0;
 
 /// 목록에서 고른 메모를 바탕화면에 띄우고 앞으로 가져온다. 숨긴 메모도 다시 띄운다.
+/// 탭 창으로 볼 때는 그 메모의 탭을 연다.
 pub async fn open_note(app: &AppHandle, id: &str) -> Result<()> {
+    if view_mode(app) == ViewMode::Tabs {
+        {
+            let state = app.state::<AppState>();
+            db::get_note(&state.db(), id)?.ok_or(Error::NoteNotFound)?;
+        }
+        return show_tab(app, id).await;
+    }
     let win = {
         let state = app.state::<AppState>();
         let conn = state.db();
@@ -218,17 +403,43 @@ pub fn show_when_ready(window: &WebviewWindow, state: &AppState) -> Result<()> {
     Ok(())
 }
 
-/// 새 메모를 만들고 띄운다. `near`가 있으면 그 창에서 조금 비켜난 곳에 두고,
+/// 새 메모를 만들고 띄운다. 탭 창으로 볼 때는 탭 창에서 연다.
+pub async fn create_note(app: &AppHandle, near: Option<&WebviewWindow>) -> Result<()> {
+    let (id, win) = create_note_record(app, near)?;
+    notify_notes_changed(app);
+    if view_mode(app) == ViewMode::Tabs {
+        show_tab(app, &id).await
+    } else {
+        open_note_window(app, &id, &win, true).await
+    }
+}
+
+/// 탭 창의 `+`. 새 메모를 만들어 고른 탭으로 저장하고 id를 돌려준다. 탭 창이 스스로 연다.
+pub fn create_tab_note(app: &AppHandle) -> Result<String> {
+    let (id, _) = create_note_record(app, None)?;
+    let state = app.state::<AppState>();
+    db::set_setting(&state.db(), db::SETTING_TABS_SELECTED, &id)?;
+    notify_list(app);
+    Ok(id)
+}
+
+/// 새 메모를 DB에 만든다. `near`가 있으면 그 창에서 조금 비켜난 곳에 두고,
 /// 그 메모가 항상 위면 새 메모도 항상 위로 만든다. 그래야 새 메모가 그 메모 뒤에 숨지 않는다.
 /// 색은 db::create_note가 순서대로 정한다.
-pub async fn create_note(app: &AppHandle, near: Option<&WebviewWindow>) -> Result<()> {
+/// 탭 창으로 볼 때 만든 메모도 바탕화면 자리를 받아 둔다. 포스트잇으로 돌아오면 그 자리에 뜬다.
+fn create_note_record(app: &AppHandle, near: Option<&WebviewWindow>) -> Result<(String, WindowState)> {
     let (monitors, primary) = monitor_areas(app);
-    let occupied: Vec<(i32, i32)> = app
-        .webview_windows()
-        .values()
-        .filter(|w| note_id_from_label(w.label()).is_some())
-        .filter_map(|w| w.outer_position().ok().map(|p| (p.x, p.y)))
-        .collect();
+    let occupied: Vec<(i32, i32)> = if view_mode(app) == ViewMode::Tabs {
+        let state = app.state::<AppState>();
+        let visible = db::list_visible(&state.db())?;
+        visible.into_iter().map(|(_, w)| (w.x, w.y)).collect()
+    } else {
+        app.webview_windows()
+            .values()
+            .filter(|w| note_id_from_label(w.label()).is_some())
+            .filter_map(|w| w.outer_position().ok().map(|p| (p.x, p.y)))
+            .collect()
+    };
 
     let (base_x, base_y, scale) = match near.and_then(|w| {
         let p = w.outer_position().ok()?;
@@ -282,16 +493,16 @@ pub async fn create_note(app: &AppHandle, near: Option<&WebviewWindow>) -> Resul
         db::create_note(&mut conn, &id, now_ms(), &win)?;
         win
     };
-    notify_notes_changed(app);
-    open_note_window(app, &id, &win, true).await
+    Ok((id, win))
 }
 
 /// 앱을 시작할 때 메모 창을 되살린다. 처음 실행이면 빈 메모 하나를 가운데에 띄운다.
+/// 탭 창으로 보고 있었으면 탭 창을 연다.
 pub async fn restore(app: &AppHandle) -> Result<()> {
-    let (first_run, visible) = {
+    let first_run = {
         let state = app.state::<AppState>();
         let conn = state.db();
-        (db::get_setting(&conn, SETTING_INITIALIZED)?.is_none(), db::list_visible(&conn)?)
+        db::get_setting(&conn, SETTING_INITIALIZED)?.is_none()
     };
     if first_run {
         create_note(app, None).await?;
@@ -299,6 +510,19 @@ pub async fn restore(app: &AppHandle) -> Result<()> {
         db::set_setting(&state.db(), SETTING_INITIALIZED, "1")?;
         return Ok(());
     }
+    if view_mode(app) == ViewMode::Tabs {
+        return open_tabs_window(app, false).await;
+    }
+    open_visible_notes(app).await
+}
+
+/// 숨기지 않은 메모를 모두 띄운다.
+async fn open_visible_notes(app: &AppHandle) -> Result<()> {
+    let visible = {
+        let state = app.state::<AppState>();
+        let conn = state.db();
+        db::list_visible(&conn)?
+    };
     for (id, win) in visible {
         if let Err(e) = open_note_window(app, &id, &win, false).await {
             eprintln!("메모 창을 열 수 없습니다 ({id}): {e}");
@@ -307,8 +531,11 @@ pub async fn restore(app: &AppHandle) -> Result<()> {
     Ok(())
 }
 
-/// 숨긴 메모를 모두 띄우고, 최소화된 메모 창도 되돌린다.
+/// 숨긴 메모를 모두 띄우고, 최소화된 메모 창도 되돌린다. 탭 창으로 볼 때는 하지 않는다.
 pub async fn show_all(app: &AppHandle) -> Result<()> {
+    if view_mode(app) == ViewMode::Tabs {
+        return Ok(());
+    }
     for window in app.webview_windows().values() {
         if note_id_from_label(window.label()).is_some() {
             let _ = window.unminimize();
@@ -333,6 +560,9 @@ pub async fn show_all(app: &AppHandle) -> Result<()> {
 
 /// 모든 메모 창에 숨기기를 요청한다. 각 창이 저장을 마친 뒤 스스로 숨는다.
 pub fn hide_all(app: &AppHandle) {
+    if view_mode(app) == ViewMode::Tabs {
+        return;
+    }
     let _ = app.emit(EVENT_HIDE_REQUEST, NoteRequest { label: None });
 }
 
@@ -371,17 +601,17 @@ pub fn set_collapsed(window: &WebviewWindow, state: &AppState, collapsed: bool) 
     Ok(())
 }
 
-/// 모든 메모 창에 입력 중인 내용을 저장하라고 요청하고 응답을 기다린다.
-/// 저장에 실패했다고 답한 창의 라벨을 돌려준다. 시간 안에 답하지 않은 창은 실패로 보지 않는다.
+fn is_editor(label: &str) -> bool {
+    note_id_from_label(label).is_some() || label == TABS_LABEL
+}
+
+/// 메모를 고치는 모든 창(메모 창, 탭 창)에 입력 중인 내용을 저장하라고 요청하고 응답을 기다린다.
+/// 저장에 실패했다고 답한 창의 라벨을 돌려준다. `strict`면 시간 안에 답하지 않은 창도 실패로 본다.
 /// 창이 응답하려면 이벤트 루프가 돌아야 하므로 별도 스레드에서 부른다.
-pub fn flush_all_notes(app: &AppHandle, timeout: Duration) -> Vec<String> {
+pub fn flush_all_editors(app: &AppHandle, timeout: Duration, strict: bool) -> Vec<String> {
     let state = app.state::<AppState>();
-    let mut waiting: Vec<String> = app
-        .webview_windows()
-        .keys()
-        .filter(|label| note_id_from_label(label).is_some())
-        .cloned()
-        .collect();
+    let mut waiting: Vec<String> =
+        app.webview_windows().keys().filter(|label| is_editor(label)).cloned().collect();
     if waiting.is_empty() {
         return vec![];
     }
@@ -405,7 +635,80 @@ pub fn flush_all_notes(app: &AppHandle, timeout: Duration) -> Vec<String> {
         }
     }
     state.finish_flush(request_id);
+    if strict {
+        failed.extend(waiting);
+    }
     failed
+}
+
+/// 보기 방식을 바꾼다. 열려 있는 창의 저장을 모두 확인한 뒤에만 창을 닫는다.
+/// 저장에 실패했거나 답이 없는 창이 있으면 바꾸지 않는다. 끝나면 트레이 메뉴를 맞춘다.
+pub fn switch_view_mode(app: &AppHandle, target: ViewMode) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let state = app.state::<AppState>();
+        {
+            let mut switching = lock(&state.switching);
+            if *switching || *lock(&state.quitting) {
+                drop(switching);
+                crate::tray::sync(&app);
+                return;
+            }
+            *switching = true;
+        }
+        if let Err(e) = switch_now(&app, target) {
+            eprintln!("보기 방식을 바꾸지 못했습니다: {e}");
+        }
+        *lock(&state.switching) = false;
+        crate::tray::sync(&app);
+    });
+}
+
+fn switch_now(app: &AppHandle, target: ViewMode) -> Result<()> {
+    let state = app.state::<AppState>();
+    if state.view_mode() == target {
+        return Ok(());
+    }
+    let failed = flush_all_editors(app, Duration::from_secs(5), true);
+    if !failed.is_empty() {
+        eprintln!("저장을 확인하지 못한 창이 있어 보기 방식을 바꾸지 않습니다: {}개", failed.len());
+        return Ok(());
+    }
+    state.flush_bounds();
+    match target {
+        ViewMode::Tabs => {
+            // 방식을 먼저 바꿔서, 닫는 동안 어떤 조작으로도 포스트잇 창이 다시 뜨지 않게 한다.
+            // 숨김, 위치, 크기는 DB에 그대로 둔다. 포스트잇으로 돌아오면 같은 자리에 뜬다.
+            state.set_view_mode(ViewMode::Tabs)?;
+            for (label, window) in app.webview_windows() {
+                if note_id_from_label(&label).is_some() {
+                    let _ = window.destroy();
+                }
+            }
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = open_tabs_window(&app, true).await {
+                    eprintln!("탭 창을 열 수 없습니다: {e}");
+                }
+            });
+        }
+        ViewMode::Sticky => {
+            save_tabs_bounds(app);
+            state.set_view_mode(ViewMode::Sticky)?;
+            if let Some(window) = app.get_webview_window(TABS_LABEL) {
+                let _ = window.destroy();
+            }
+            discard_blank_notes(app)?;
+            notify_list(app);
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = open_visible_notes(&app).await {
+                    eprintln!("메모 창을 열 수 없습니다: {e}");
+                }
+            });
+        }
+    }
+    Ok(())
 }
 
 /// 트레이의 "종료". 모든 메모의 저장을 확인한 뒤 끝낸다.
@@ -421,9 +724,10 @@ pub fn quit(app: &AppHandle) {
             }
             *quitting = true;
         }
-        let failed = flush_all_notes(&app, Duration::from_secs(5));
+        let failed = flush_all_editors(&app, Duration::from_secs(5), false);
         if failed.is_empty() {
             state.flush_bounds();
+            save_tabs_bounds(&app);
             app.exit(0);
         } else {
             eprintln!("저장하지 못한 메모 창이 있어 종료하지 않습니다: {}개", failed.len());
@@ -435,6 +739,22 @@ pub fn quit(app: &AppHandle) {
 /// 모든 창의 이벤트. 메모 창의 위치와 크기를 저장하고 닫기를 숨기기로 바꾼다.
 pub fn on_window_event(window: &Window, event: &WindowEvent) {
     let label = window.label();
+    if label == TABS_LABEL {
+        match event {
+            // 바로 닫지 않고 화면에 저장을 맡긴다. 화면이 저장한 뒤 tabs_close를 부른다.
+            WindowEvent::CloseRequested { api, .. } => {
+                api.prevent_close();
+                let _ = window.app_handle().emit_to(
+                    TABS_LABEL,
+                    EVENT_HIDE_REQUEST,
+                    NoteRequest { label: Some(TABS_LABEL.to_string()) },
+                );
+            }
+            WindowEvent::Destroyed => window.state::<AppState>().forget_window(label),
+            _ => {}
+        }
+        return;
+    }
     let Some(id) = note_id_from_label(label) else { return };
     let state = window.state::<AppState>();
     match event {
@@ -472,5 +792,9 @@ mod tests {
         assert_eq!(note_id_from_label(&label), Some("0192-abc"));
         assert_eq!(note_id_from_label("note-"), None);
         assert_eq!(note_id_from_label("list"), None);
+        assert_eq!(note_id_from_label(TABS_LABEL), None);
+        assert!(is_editor(&label));
+        assert!(is_editor(TABS_LABEL));
+        assert!(!is_editor(LIST_LABEL));
     }
 }

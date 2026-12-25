@@ -2,10 +2,10 @@
 //! 어느 창이 어느 명령을 부를 수 있는지는 capabilities/에서 정한다.
 //! 모든 명령은 async로 두어 메인 스레드를 막지 않는다.
 
-use crate::db::{self, HideOutcome, Note, NoteSummary, TrashOutcome, WindowState};
+use crate::db::{self, HideOutcome, Note, NoteSummary, TabSummary, TrashOutcome, WindowState};
 use crate::error::{Error, Result};
 use crate::state::{AppState, FlushReply};
-use crate::windows::{self, note_id_from_label, notify_notes_changed, now_ms};
+use crate::windows::{self, note_id_from_label, notify_list, notify_notes_changed, now_ms, TABS_LABEL};
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State, WebviewWindow};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult};
@@ -182,6 +182,110 @@ pub async fn purge_note(
 #[tauri::command]
 pub async fn create_note_near(app: AppHandle, window: WebviewWindow) -> Result<()> {
     windows::create_note(&app, Some(&window)).await
+}
+
+// ---- 탭 창 ----
+// 탭 창은 여러 메모를 다루므로 메모 id를 받는다. 탭 창에서만 부를 수 있다.
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TabsView {
+    pub tabs: Vec<TabSummary>,
+    /// 처음 열 탭. 지난번에 고른 탭이 없으면 첫 탭이다.
+    pub selected: Option<String>,
+}
+
+fn ensure_tabs(window: &WebviewWindow) -> Result<()> {
+    if window.label() == TABS_LABEL {
+        Ok(())
+    } else {
+        Err(Error::NotATabsWindow)
+    }
+}
+
+#[tauri::command]
+pub async fn tabs_list(window: WebviewWindow, state: State<'_, AppState>) -> Result<TabsView> {
+    ensure_tabs(&window)?;
+    let conn = state.db();
+    let tabs = db::list_tabs(&conn)?;
+    let selected = db::get_setting(&conn, db::SETTING_TABS_SELECTED)?
+        .filter(|id| tabs.iter().any(|t| &t.id == id))
+        .or_else(|| tabs.first().map(|t| t.id.clone()));
+    Ok(TabsView { tabs, selected })
+}
+
+#[tauri::command]
+pub async fn tabs_get_note(window: WebviewWindow, state: State<'_, AppState>, id: String) -> Result<Note> {
+    ensure_tabs(&window)?;
+    db::get_note(&state.db(), &id)?.ok_or(Error::NoteNotFound)
+}
+
+#[tauri::command]
+pub async fn tabs_save(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    id: String,
+    content: String,
+) -> Result<i64> {
+    ensure_tabs(&window)?;
+    let revision = db::save_content(&state.db(), &id, &content, now_ms())?;
+    notify_list(window.app_handle());
+    Ok(revision)
+}
+
+/// 고른 탭을 기억한다. 다음에 탭 창을 열면 이 탭이 열린다.
+#[tauri::command]
+pub async fn tabs_select(window: WebviewWindow, state: State<'_, AppState>, id: String) -> Result<()> {
+    ensure_tabs(&window)?;
+    db::set_setting(&state.db(), db::SETTING_TABS_SELECTED, &id)
+}
+
+/// 새 메모를 만들고 그 id를 돌려준다.
+#[tauri::command]
+pub async fn tabs_create(app: AppHandle, window: WebviewWindow) -> Result<String> {
+    ensure_tabs(&window)?;
+    windows::create_tab_note(&app)
+}
+
+#[tauri::command]
+pub async fn tabs_set_color(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    id: String,
+    color: String,
+) -> Result<i64> {
+    ensure_tabs(&window)?;
+    let revision = db::set_color(&state.db(), &id, &color, now_ms())?;
+    notify_list(window.app_handle());
+    Ok(revision)
+}
+
+/// 메모를 휴지통으로 보낸다. 화면은 그 탭의 저장을 마친 뒤 부른다. 내용이 공백뿐이면 바로 지운다.
+#[tauri::command]
+pub async fn tabs_trash(window: WebviewWindow, state: State<'_, AppState>, id: String) -> Result<()> {
+    ensure_tabs(&window)?;
+    let outcome = {
+        let mut conn = state.db();
+        db::trash_note(&mut conn, &id, now_ms())?
+    };
+    if outcome == TrashOutcome::Discarded {
+        state.forget_bounds(&id);
+    }
+    notify_list(window.app_handle());
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn tabs_menu(window: WebviewWindow, id: String) -> Result<()> {
+    ensure_tabs(&window)?;
+    windows::show_tabs_menu(&window, &id)
+}
+
+/// 탭 창을 닫는다. 화면은 저장을 마친 뒤 부른다.
+#[tauri::command]
+pub async fn tabs_close(app: AppHandle, window: WebviewWindow) -> Result<()> {
+    ensure_tabs(&window)?;
+    windows::close_tabs_window(&app)
 }
 
 /// 저장 확인 요청에 대한 응답.

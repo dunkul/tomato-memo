@@ -16,6 +16,15 @@ fn main() {
         "open_note",
         "restore_note",
         "purge_note",
+        "tabs_list",
+        "tabs_get_note",
+        "tabs_save",
+        "tabs_select",
+        "tabs_create",
+        "tabs_set_color",
+        "tabs_trash",
+        "tabs_menu",
+        "tabs_close",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))
         .expect("tauri build script failed");

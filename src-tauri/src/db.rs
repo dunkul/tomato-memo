@@ -489,6 +489,79 @@ pub fn show_note(conn: &Connection, id: &str) -> Result<WindowState> {
     get_window(conn, id)?.ok_or(Error::NoteNotFound)
 }
 
+/// 메모를 보는 방식. 포스트잇과 탭 창은 함께 열리지 않는다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewMode {
+    Sticky,
+    Tabs,
+}
+
+const SETTING_VIEW_MODE: &str = "view_mode";
+pub const SETTING_TABS_SELECTED: &str = "tabs_selected";
+pub const SETTING_TABS_BOUNDS: &str = "tabs_bounds";
+
+/// 저장된 보기 방식. 값이 없거나 알 수 없으면 포스트잇이다.
+pub fn view_mode(conn: &Connection) -> Result<ViewMode> {
+    Ok(match get_setting(conn, SETTING_VIEW_MODE)?.as_deref() {
+        Some("tabs") => ViewMode::Tabs,
+        _ => ViewMode::Sticky,
+    })
+}
+
+pub fn set_view_mode(conn: &Connection, mode: ViewMode) -> Result<()> {
+    let value = match mode {
+        ViewMode::Sticky => "sticky",
+        ViewMode::Tabs => "tabs",
+    };
+    set_setting(conn, SETTING_VIEW_MODE, value)
+}
+
+/// 탭 창의 탭 하나.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TabSummary {
+    pub id: String,
+    pub color: String,
+    pub title: String,
+}
+
+/// 탭 창의 탭들. 휴지통을 뺀 모든 메모를 만든 순서대로 돌려준다.
+pub fn list_tabs(conn: &Connection) -> Result<Vec<TabSummary>> {
+    let sql = format!(
+        "SELECT id, color, substr(content, 1, {SUMMARY_SOURCE_CHARS}) AS head FROM notes
+         WHERE deleted_at IS NULL ORDER BY created_at ASC, rowid ASC"
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let rows = stmt.query_map([], |row| {
+        let head: String = row.get("head")?;
+        Ok(TabSummary { id: row.get("id")?, color: row.get("color")?, title: title_of(&head) })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// 휴지통 밖에서 내용이 공백뿐인 메모를 지우고 그 id를 돌려준다.
+/// 탭 창을 닫거나 포스트잇으로 바꿀 때 쓴다. 공백 판단은 `hide_note`와 같다.
+pub fn discard_blank_notes(conn: &mut Connection) -> Result<Vec<String>> {
+    let tx = conn.transaction()?;
+    let blank: Vec<String> = {
+        let mut stmt = tx.prepare("SELECT id, content FROM notes WHERE deleted_at IS NULL")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut blank = vec![];
+        for row in rows {
+            let (id, content) = row?;
+            if content.trim().is_empty() {
+                blank.push(id);
+            }
+        }
+        blank
+    };
+    for id in &blank {
+        tx.execute("DELETE FROM notes WHERE id = ?1", [id])?;
+    }
+    tx.commit()?;
+    Ok(blank)
+}
+
 pub fn get_setting(conn: &Connection, key: &str) -> Result<Option<String>> {
     Ok(conn
         .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0))
@@ -638,6 +711,51 @@ mod tests {
         assert_eq!(note.created_at, 1000);
         assert_eq!(note.updated_at, 1000);
         assert_eq!(get_window(&db.conn, "a").unwrap().unwrap(), win());
+    }
+
+    #[test]
+    fn view_mode_defaults_to_sticky_and_round_trips() {
+        let db = TestDb::new();
+        assert_eq!(view_mode(&db.conn).unwrap(), ViewMode::Sticky);
+        set_view_mode(&db.conn, ViewMode::Tabs).unwrap();
+        assert_eq!(view_mode(&db.conn).unwrap(), ViewMode::Tabs);
+        set_setting(&db.conn, SETTING_VIEW_MODE, "unknown").unwrap();
+        assert_eq!(view_mode(&db.conn).unwrap(), ViewMode::Sticky);
+    }
+
+    #[test]
+    fn tabs_are_in_creation_order_without_trash() {
+        let mut db = TestDb::new();
+        create_note(&mut db.conn, "b", 20, &win()).unwrap();
+        create_note(&mut db.conn, "a", 10, &win()).unwrap();
+        create_note(&mut db.conn, "c", 30, &win()).unwrap();
+        save_content(&db.conn, "a", "\n  첫 메모\n본문", 40).unwrap();
+        save_content(&db.conn, "c", "버릴 메모", 41).unwrap();
+        trash_note(&mut db.conn, "c", 42).unwrap();
+        let tabs = list_tabs(&db.conn).unwrap();
+        let ids: Vec<&str> = tabs.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b"]);
+        assert_eq!(tabs[0].title, "첫 메모");
+        assert_eq!(tabs[1].title, "새 메모");
+    }
+
+    #[test]
+    fn discard_blank_notes_keeps_notes_with_content_and_trash() {
+        let mut db = TestDb::new();
+        for id in ["empty", "spaces", "kept", "trashed"] {
+            create_note(&mut db.conn, id, 1, &win()).unwrap();
+        }
+        save_content(&db.conn, "spaces", " \n\t\u{3000} ", 2).unwrap();
+        save_content(&db.conn, "kept", "  내용  ", 2).unwrap();
+        save_content(&db.conn, "trashed", "지운 메모", 2).unwrap();
+        trash_note(&mut db.conn, "trashed", 3).unwrap();
+
+        let mut discarded = discard_blank_notes(&mut db.conn).unwrap();
+        discarded.sort();
+        assert_eq!(discarded, ["empty", "spaces"]);
+        assert!(get_note(&db.conn, "kept").unwrap().is_some());
+        assert!(get_window(&db.conn, "empty").unwrap().is_none());
+        assert_eq!(list_notes(&db.conn, "", true).unwrap().len(), 1);
     }
 
     #[test]

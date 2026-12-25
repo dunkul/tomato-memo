@@ -50,6 +50,26 @@ export interface NoteSummary {
   isVisible: boolean;
 }
 
+/** 탭 창의 탭 하나. */
+export interface TabSummary {
+  id: string;
+  color: NoteColor;
+  title: string;
+}
+
+export interface TabsView {
+  tabs: TabSummary[];
+  /** 처음 열 탭. 메모가 없으면 null. */
+  selected: string | null;
+}
+
+/** 탭 우클릭 메뉴에서 고른 것. */
+export interface TabsMenuAction {
+  action: "color" | "delete";
+  id: string;
+  color: NoteColor | null;
+}
+
 export type { UnlistenFn };
 
 export const api = {
@@ -91,4 +111,22 @@ export const api = {
   /** 확인 창을 띄우고, 영구 삭제했으면 true. */
   purgeNote: (id: string) => invoke<boolean>("purge_note", { id }),
   onNotesChanged: (handler: () => void) => listen<null>("notes-changed", () => handler()),
+
+  // 탭 창. 여러 메모를 다루므로 메모 id를 넘긴다.
+  tabsList: () => invoke<TabsView>("tabs_list"),
+  tabsGetNote: (id: string) => invoke<Note>("tabs_get_note", { id }),
+  tabsSave: (id: string, content: string) => invoke<number>("tabs_save", { id, content }),
+  tabsSelect: (id: string) => invoke<void>("tabs_select", { id }),
+  /** 새 메모를 만들고 그 id를 돌려준다. */
+  tabsCreate: () => invoke<string>("tabs_create"),
+  tabsSetColor: (id: string, color: NoteColor) => invoke<number>("tabs_set_color", { id, color }),
+  /** 그 탭의 저장을 마친 뒤 부른다. */
+  tabsTrash: (id: string) => invoke<void>("tabs_trash", { id }),
+  tabsMenu: (id: string) => invoke<void>("tabs_menu", { id }),
+  /** 저장을 마친 뒤 부른다. 성공하면 탭 창이 닫힌다. */
+  tabsClose: () => invoke<void>("tabs_close"),
+  /** 목록 창이나 트레이에서 이 메모의 탭을 열라고 했다. */
+  onTabsSelect: (handler: (id: string) => void) => listen<string>("tabs:select", (e) => handler(e.payload)),
+  onTabsMenu: (handler: (action: TabsMenuAction) => void) =>
+    listen<TabsMenuAction>("tabs:menu", (e) => handler(e.payload)),
 };

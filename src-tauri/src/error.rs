@@ -11,6 +11,7 @@ pub enum Error {
     NoteNotFound,
     InvalidInput(&'static str),
     NotANoteWindow,
+    NotATabsWindow,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -28,6 +29,7 @@ impl fmt::Display for Error {
             Error::NoteNotFound => write!(f, "메모를 찾을 수 없습니다"),
             Error::InvalidInput(what) => write!(f, "잘못된 값: {what}"),
             Error::NotANoteWindow => write!(f, "메모 창이 아닙니다"),
+            Error::NotATabsWindow => write!(f, "탭 창이 아닙니다"),
         }
     }
 }

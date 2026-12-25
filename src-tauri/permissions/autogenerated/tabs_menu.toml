@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-tabs-menu"
+description = "Enables the tabs_menu command without any pre-configured scope."
+commands.allow = ["tabs_menu"]
+
+[[permission]]
+identifier = "deny-tabs-menu"
+description = "Denies the tabs_menu command without any pre-configured scope."
+commands.deny = ["tabs_menu"]

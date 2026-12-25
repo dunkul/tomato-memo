@@ -3,6 +3,7 @@ import "./styles.css";
 import { api } from "./api";
 import ListWindow from "./windows/ListWindow.vue";
 import NoteWindow from "./windows/NoteWindow.vue";
+import TabsWindow from "./windows/TabsWindow.vue";
 
 // 새로고침과 인쇄는 쓸 일이 없고, 새로고침은 입력 중인 내용을 날릴 수 있다.
 window.addEventListener(
@@ -25,6 +26,8 @@ window.addEventListener("contextmenu", (e) => {
 const label = api.currentLabel();
 if (label === "list") {
   createApp(ListWindow).mount("#app");
+} else if (label === "tabs") {
+  createApp(TabsWindow).mount("#app");
 } else if (label.startsWith("note-")) {
   createApp(NoteWindow).mount("#app");
 }

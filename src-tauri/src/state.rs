@@ -1,6 +1,6 @@
 //! 앱 전체가 함께 쓰는 상태.
 
-use crate::db;
+use crate::db::{self, ViewMode};
 use crate::geometry::StoredBounds;
 use rusqlite::Connection;
 use std::collections::{HashMap, HashSet};
@@ -23,6 +23,10 @@ pub struct AppState {
     next_request_id: Mutex<u64>,
     /// 종료나 모두 숨기기를 한 번에 하나만 하게 한다.
     pub quitting: Mutex<bool>,
+    /// 지금 보기 방식. DB에도 저장한다. 창 이벤트마다 DB를 읽지 않도록 메모리에 둔다.
+    view_mode: Mutex<ViewMode>,
+    /// 보기 방식을 바꾸는 중. 한 번에 하나만 바꾼다.
+    pub switching: Mutex<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -43,7 +47,7 @@ pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl AppState {
-    pub fn new(conn: Connection) -> Self {
+    pub fn new(conn: Connection, view_mode: ViewMode) -> Self {
         let db = Arc::new(Mutex::new(conn));
         let (tx, rx) = mpsc::channel::<BoundsMessage>();
         let writer_db = db.clone();
@@ -59,7 +63,20 @@ impl AppState {
             flush_waiters: Mutex::new(HashMap::new()),
             next_request_id: Mutex::new(1),
             quitting: Mutex::new(false),
+            view_mode: Mutex::new(view_mode),
+            switching: Mutex::new(false),
         }
+    }
+
+    pub fn view_mode(&self) -> ViewMode {
+        *lock(&self.view_mode)
+    }
+
+    /// 보기 방식을 DB에 저장한 뒤 메모리 값을 바꾼다. 저장에 실패하면 바꾸지 않는다.
+    pub fn set_view_mode(&self, mode: ViewMode) -> crate::error::Result<()> {
+        db::set_view_mode(&self.db(), mode)?;
+        *lock(&self.view_mode) = mode;
+        Ok(())
     }
 
     pub fn db(&self) -> MutexGuard<'_, Connection> {
@@ -202,7 +219,7 @@ mod tests {
             always_on_top: false,
         };
         db::create_note(&mut conn, "a", 1, &win).unwrap();
-        (dir, AppState::new(conn))
+        (dir, AppState::new(conn, ViewMode::Sticky))
     }
 
     fn bounds(x: i32, height: Option<f64>) -> StoredBounds {

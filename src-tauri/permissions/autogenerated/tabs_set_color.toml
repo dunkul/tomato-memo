@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-tabs-set-color"
+description = "Enables the tabs_set_color command without any pre-configured scope."
+commands.allow = ["tabs_set_color"]
+
+[[permission]]
+identifier = "deny-tabs-set-color"
+description = "Denies the tabs_set_color command without any pre-configured scope."
+commands.deny = ["tabs_set_color"]
