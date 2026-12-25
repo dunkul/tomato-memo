@@ -76,8 +76,15 @@ pub fn run() {
             commands::tabs_menu,
             commands::tabs_close,
         ])
-        .build(tauri::generate_context!())
-        .expect("토마토메모를 시작할 수 없습니다");
+        .build(tauri::generate_context!());
+    let app = match app {
+        Ok(app) => app,
+        Err(e) => {
+            // 오류 문구에는 메모 내용이 들어가지 않는다(error.rs).
+            platform::show_fatal_error(&format!("토마토메모를 시작할 수 없습니다.\n\n{e}"));
+            std::process::exit(1);
+        }
+    };
 
     app.run(|app, event| match event {
         // 마지막 창이 닫혀도 트레이에 남는다. 트레이의 "종료"만 code를 넣어 끝낸다.

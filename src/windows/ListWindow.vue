@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref } from "vue";
+import { nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
 import { api, type NoteSummary, type UnlistenFn } from "../api";
 
 // 목록에서는 메모를 편집하지 않는다. 편집은 메모 창 한 곳에서만 한다.
@@ -8,7 +8,8 @@ type Tab = "notes" | "trash";
 
 const tab = ref<Tab>("notes");
 const query = ref("");
-const items = ref<NoteSummary[]>([]);
+// 목록은 통째로 바꾸기만 한다. 항목마다 반응형으로 감싸지 않아서 다시 불러올 때 가볍다.
+const items = shallowRef<NoteSummary[]>([]);
 const loaded = ref(false);
 const message = ref<string | null>(null);
 const busyId = ref<string | null>(null);

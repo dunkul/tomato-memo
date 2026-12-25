@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 import { api, type TabsMenuAction, type TabSummary, type UnlistenFn } from "../api";
 import { AutoSaver } from "../autosave";
+import { answerFlushRequests } from "../flushGuard";
 import { titleOf } from "../markdown";
 import { createRichEditor, type RichEditor } from "../richEditor";
 
@@ -15,8 +16,6 @@ const LABEL = "tabs";
 const tabs = ref<TabSummary[]>([]);
 const selectedId = ref<string | null>(null);
 const loaded = ref(false);
-/** 탭을 바꾸는 중. 이때는 입력을 막는다. 다른 메모에 입력이 섞이지 않게 한다. */
-const switching = ref(false);
 const failing = ref(false);
 const message = ref<string | null>(null);
 const host = ref<HTMLElement | null>(null);
@@ -47,12 +46,11 @@ function showError(text: string) {
 
 // 입력 잠금. 탭을 누르는 순간 잠그고, 기다리는 전환이 모두 끝나야 푼다.
 // 탭 B를 여는 중에 C를 누르면, B가 열린 뒤 C로 바뀌기 전까지 친 글자가 B에 들어가지 않게 한다.
+// 잠그면 편집기가 고치기를 받지 않으므로 onChange도 불리지 않는다.
 let inputLocks = 0;
 function applyLock() {
-  const locked = inputLocks > 0;
-  switching.value = locked;
   // Vue가 다시 그리기를 기다리지 않고 바로 막는다.
-  editor?.setLocked(locked);
+  editor?.setLocked(inputLocks > 0);
 }
 function lockInput() {
   inputLocks += 1;
@@ -90,45 +88,55 @@ async function reloadTabs() {
   return view;
 }
 
-/** 이 탭을 연다. 지금 탭을 저장하지 못하면 바꾸지 않는다. 큐 안에서만 부른다. */
-async function openTab(id: string) {
+/**
+ * 이 탭을 연다. 지금 탭을 저장하지 못하면 바꾸지 않는다. 큐 안에서만 부른다.
+ * 탭 줄에서 화살표로 옮길 때는 포커스를 탭에 두도록 `focusEditor`를 끈다.
+ */
+async function openTab(id: string, focusEditor = true) {
   if (id === selectedId.value && saver) {
-    editor?.focus();
+    if (focusEditor) editor?.focus();
     return;
   }
   // 입력을 먼저 막고 저장한다. 저장한 뒤에 친 글자가 저장되지 않은 채 사라지지 않게 한다.
   lockInput();
   try {
-    if (!(await flushCurrent())) {
+    if (await flushCurrent()) {
+      await swapTo(id);
+    } else {
       showError("지금 메모를 저장하지 못해서 탭을 바꾸지 않았습니다. 다시 시도하는 중입니다.");
-      return;
     }
-    const note = await api.tabsGetNote(id);
-    saver?.dispose();
-    saver = new AutoSaver(
-      note.content,
-      (content) => api.tabsSave(id, content),
-      (isFailing) => {
-        failing.value = isFailing;
-      },
-    );
-    failing.value = false;
-    selectedId.value = id;
-    const tab = tabs.value.find((t) => t.id === id);
-    if (tab) {
-      tab.title = titleOf(note.content);
-      tab.color = note.color;
-    }
-    editor?.setDoc(note.content);
-    api.tabsSelect(id).catch(() => {});
   } catch (e) {
     showError(`메모를 불러오지 못했습니다. ${e}`);
   } finally {
     unlockInput();
   }
   await nextTick();
-  strip.value?.querySelector<HTMLElement>(`[data-tab-id="${id}"]`)?.scrollIntoView({ inline: "nearest" });
-  editor?.focus();
+  const shown = selectedId.value;
+  if (shown) strip.value?.querySelector<HTMLElement>(`[data-tab-id="${shown}"]`)?.scrollIntoView({ inline: "nearest" });
+  // 바꾸지 못했어도 편집기로 돌아간다. 단축키로 바꿀 때 조합을 끝내려고 포커스를 뺐을 수 있다.
+  if (focusEditor) editor?.focus();
+}
+
+/** 메모를 불러온 뒤 저장, 고른 탭, 편집기 내용을 한 번에 바꾼다. 그 사이에 기다리지 않아서 다른 작업이 끼어들지 않는다. */
+async function swapTo(id: string) {
+  const note = await api.tabsGetNote(id);
+  saver?.dispose();
+  saver = new AutoSaver(
+    note.content,
+    (content) => api.tabsSave(id, content),
+    (isFailing) => {
+      failing.value = isFailing;
+    },
+  );
+  failing.value = false;
+  selectedId.value = id;
+  const tab = tabs.value.find((t) => t.id === id);
+  if (tab) {
+    tab.title = titleOf(note.content);
+    tab.color = note.color;
+  }
+  editor?.setDoc(note.content);
+  api.tabsSelect(id).catch(() => {});
 }
 
 /** 고른 탭이 없어졌으면 다른 탭을 연다. */
@@ -143,7 +151,7 @@ async function openFallback(view: { selected: string | null }, nearIndex = 0) {
 }
 
 onMounted(async () => {
-  if (host.value) editor = createRichEditor(host.value, { onChange, onBlur: onEditorBlur });
+  if (host.value) editor = createRichEditor(host.value, { onChange, onBlur });
   try {
     const view = await reloadTabs();
     if (view.selected) await enqueue(() => openTab(view.selected!));
@@ -176,11 +184,14 @@ onMounted(async () => {
           }),
       ),
     );
-    unlisteners.push(await api.onTabsMenu((action) => void withLock(() => onMenu(action))));
+    // 메뉴는 입력을 미리 잠그지 않는다. 지금 탭을 지울 때는 trashTab이 잠그고 저장한 뒤 지운다.
+    unlisteners.push(await api.onTabsMenu((action) => void enqueue(() => onMenu(action))));
     unlisteners.push(
-      await api.onFlushRequest(async (requestId) => {
-        const ok = await flushCurrent();
-        await api.flushDone(requestId, ok).catch(() => {});
+      await answerFlushRequests({
+        endComposition: () => editor?.endComposition() ?? Promise.resolve(),
+        flush: flushCurrent,
+        lock: lockInput,
+        unlock: unlockInput,
       }),
     );
     unlisteners.push(
@@ -202,6 +213,8 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  // 화면을 다시 불러올 때(개발 중) 쓰던 글자를 저장한다. 이미 하던 저장은 dispose 뒤에도 끝까지 한다.
+  saver?.flush().catch(() => {});
   saver?.dispose();
   editor?.destroy();
   unlisteners.forEach((off) => off());
@@ -211,21 +224,17 @@ onBeforeUnmount(() => {
 });
 
 function onChange(value: string) {
-  if (!saver || switching.value) return;
+  if (!saver) return;
   saver.update(value);
   if (selected.value) selected.value.title = titleOf(value);
-}
-
-function onEditorBlur() {
-  saver?.flush().catch(() => {});
 }
 
 function onBlur() {
   saver?.flush().catch(() => {});
 }
 
-function selectTab(id: string) {
-  void withLock(() => openTab(id));
+function selectTab(id: string, focusEditor = true) {
+  void withLock(() => openTab(id, focusEditor));
 }
 
 function createTab() {
@@ -310,7 +319,7 @@ function onTabKeyDown(e: KeyboardEvent, index: number) {
   const next = tabs.value[index + (e.key === "ArrowRight" ? 1 : -1)];
   if (!next) return;
   strip.value?.querySelector<HTMLElement>(`[data-tab-id="${next.id}"]`)?.focus();
-  selectTab(next.id);
+  selectTab(next.id, false);
 }
 
 /** 탭 줄에서 휠을 굴리면 옆으로 넘긴다. */
@@ -377,9 +386,9 @@ function closeWindow() {
       </div>
     </div>
 
-    <div v-if="message || failing" class="status" role="alert">
-      <span>{{ message ?? "저장하지 못했습니다. 다시 시도하는 중입니다." }}</span>
-      <button v-if="message" class="status-close" @click="message = null">닫기</button>
+    <div v-if="failing || message" class="status" role="alert">
+      <span>{{ failing ? "저장하지 못했습니다. 다시 시도하는 중입니다." : message }}</span>
+      <button v-if="!failing" class="status-close" @click="message = null">닫기</button>
     </div>
   </div>
 </template>

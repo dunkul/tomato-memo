@@ -21,7 +21,7 @@ pub struct AppState {
     /// 저장 확인 요청 번호 → 응답을 받을 곳.
     flush_waiters: Mutex<HashMap<u64, Sender<FlushReply>>>,
     next_request_id: Mutex<u64>,
-    /// 종료나 모두 숨기기를 한 번에 하나만 하게 한다.
+    /// 종료하는 중. 종료를 한 번에 하나만 하고, 그동안 보기 방식을 바꾸지 않는다.
     pub quitting: Mutex<bool>,
     /// 지금 보기 방식. DB에도 저장한다. 창 이벤트마다 DB를 읽지 않도록 메모리에 둔다.
     view_mode: Mutex<ViewMode>,
@@ -155,11 +155,21 @@ fn bounds_writer(db: Arc<Mutex<Connection>>, rx: mpsc::Receiver<BoundsMessage>) 
         if pending.is_empty() {
             return;
         }
-        let conn = lock(&db);
-        for (id, b) in pending.drain() {
-            if let Err(e) = db::update_bounds(&conn, &id, b.x, b.y, b.width, b.height) {
-                eprintln!("창 위치 저장 실패 ({id}): {e}");
+        // 한 트랜잭션으로 저장한다. 창마다 따로 저장하면 창 수만큼 디스크에 기록을 기다린다.
+        let mut conn = lock(&db);
+        let saved = (|| -> crate::error::Result<()> {
+            let tx = conn.transaction()?;
+            for (id, b) in pending.drain() {
+                if let Err(e) = db::update_bounds(&tx, &id, b.x, b.y, b.width, b.height) {
+                    eprintln!("창 위치 저장 실패 ({id}): {e}");
+                }
             }
+            tx.commit()?;
+            Ok(())
+        })();
+        if let Err(e) = saved {
+            pending.clear();
+            eprintln!("창 위치 저장 실패: {e}");
         }
     };
     loop {

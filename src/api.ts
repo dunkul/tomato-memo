@@ -99,9 +99,12 @@ export const api = {
   /** 숨기라는 요청. label이 null이면 모든 메모 창이 대상이다. */
   onHideRequest: (handler: (label: string | null) => void) =>
     listen<{ label: string | null }>("note:hide-request", (e) => handler(e.payload.label)),
-  /** 종료 전에 입력 중인 내용을 저장하라는 요청. */
+  /** 종료나 보기 방식을 바꾸기 전에 입력 중인 내용을 저장하라는 요청. */
   onFlushRequest: (handler: (requestId: number) => void) =>
     listen<number>("note:flush-request", (e) => handler(e.payload)),
+  /** 저장을 확인한 뒤 창을 닫지 않기로 했다. 잠근 입력을 푼다. */
+  onFlushRelease: (handler: (requestId: number) => void) =>
+    listen<number>("note:flush-release", (e) => handler(e.payload)),
 
   // 목록 창
   listNotes: (query: string, trash: boolean) => invoke<NoteSummary[]>("list_notes", { query, trash }),

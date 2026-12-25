@@ -17,3 +17,14 @@ pub fn attach_magnet(window: &WebviewWindow) {
 /// 다른 OS에서는 아직 자석 정렬을 하지 않는다.
 #[cfg(not(windows))]
 pub fn attach_magnet(_window: &WebviewWindow) {}
+
+/// 앱을 시작하지 못했을 때 알린다. 배포 빌드는 콘솔이 없어서, 알리지 않으면 아무 말 없이 꺼진다.
+#[cfg(windows)]
+pub fn show_fatal_error(message: &str) {
+    windows::show_error_box("토마토메모", message);
+}
+
+#[cfg(not(windows))]
+pub fn show_fatal_error(message: &str) {
+    eprintln!("{message}");
+}

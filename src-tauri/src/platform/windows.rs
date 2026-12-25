@@ -116,3 +116,14 @@ unsafe extern "system" fn subclass_proc(
         _ => unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) },
     }
 }
+
+/// 오류 알림 창. 앱 창을 만들기 전에도 띄울 수 있다.
+pub fn show_error_box(title: &str, message: &str) {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (text, caption) = (wide(message), wide(title));
+    unsafe {
+        MessageBoxW(None, PCWSTR(text.as_ptr()), PCWSTR(caption.as_ptr()), MB_OK | MB_ICONERROR);
+    }
+}

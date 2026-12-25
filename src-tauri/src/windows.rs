@@ -26,6 +26,8 @@ const SETTING_INITIALIZED: &str = "initialized";
 pub const EVENT_HIDE_REQUEST: &str = "note:hide-request";
 pub const EVENT_DELETE_REQUEST: &str = "note:delete-request";
 pub const EVENT_FLUSH_REQUEST: &str = "note:flush-request";
+/// 저장 확인 뒤 잠근 입력을 다시 풀라는 알림. 창을 닫지 않기로 했을 때 보낸다.
+pub const EVENT_FLUSH_RELEASE: &str = "note:flush-release";
 pub const EVENT_NOTES_CHANGED: &str = "notes-changed";
 pub const EVENT_TABS_SELECT: &str = "tabs:select";
 pub const EVENT_TABS_MENU: &str = "tabs:menu";
@@ -57,6 +59,16 @@ pub fn notify_list(app: &AppHandle) {
 
 fn view_mode(app: &AppHandle) -> ViewMode {
     app.state::<AppState>().view_mode()
+}
+
+/// 이미 열린 창을 되돌려 보이고, `focus`면 앞으로 가져온다.
+fn bring_back(window: &WebviewWindow, focus: bool) -> Result<()> {
+    window.unminimize()?;
+    window.show()?;
+    if focus {
+        window.set_focus()?;
+    }
+    Ok(())
 }
 
 pub fn note_label(id: &str) -> String {
@@ -117,12 +129,7 @@ pub async fn open_note_window(app: &AppHandle, id: &str, win: &WindowState, focu
     }
     let label = note_label(id);
     if let Some(existing) = app.get_webview_window(&label) {
-        existing.unminimize()?;
-        existing.show()?;
-        if focus {
-            existing.set_focus()?;
-        }
-        return Ok(());
+        return bring_back(&existing, focus);
     }
 
     let collapsed = win.is_collapsed;
@@ -152,6 +159,11 @@ pub async fn open_note_window(app: &AppHandle, id: &str, win: &WindowState, focu
         .visible(false)
         .focused(focus)
         .build()?;
+    // 만드는 사이에 탭 창으로 바뀌었으면 닫는다. 바꾸는 쪽이 창을 닫을 때 이 창은 아직 없었을 수 있다.
+    if state.view_mode() == ViewMode::Tabs {
+        let _ = window.destroy();
+        return Ok(());
+    }
 
     // 위치는 물리 픽셀로 정한다. 그다음 크기를 논리 픽셀로 다시 정해서
     // 배율이 다른 모니터로 옮겨진 경우에도 크기가 그대로 되게 한다.
@@ -181,10 +193,7 @@ fn show_later_if_not_ready(window: &WebviewWindow) {
 /// 목록 창을 띄운다. 이미 열려 있으면 앞으로 가져온다.
 pub async fn open_list_window(app: &AppHandle) -> Result<()> {
     if let Some(existing) = app.get_webview_window(LIST_LABEL) {
-        existing.unminimize()?;
-        existing.show()?;
-        existing.set_focus()?;
-        return Ok(());
+        return bring_back(&existing, true);
     }
     let state = app.state::<AppState>();
     state.request_focus_on_ready(LIST_LABEL);
@@ -201,16 +210,15 @@ pub async fn open_list_window(app: &AppHandle) -> Result<()> {
 }
 
 /// 탭 창을 띄운다. 이미 열려 있으면 앞으로 가져온다. 위치와 크기는 지난번 그대로다.
+/// 포스트잇으로 보는 동안에는 띄우지 않는다.
 pub async fn open_tabs_window(app: &AppHandle, focus: bool) -> Result<()> {
-    if let Some(existing) = app.get_webview_window(TABS_LABEL) {
-        existing.unminimize()?;
-        existing.show()?;
-        if focus {
-            existing.set_focus()?;
-        }
+    let state = app.state::<AppState>();
+    if state.view_mode() != ViewMode::Tabs {
         return Ok(());
     }
-    let state = app.state::<AppState>();
+    if let Some(existing) = app.get_webview_window(TABS_LABEL) {
+        return bring_back(&existing, focus);
+    }
     let saved = db::get_setting(&state.db(), db::SETTING_TABS_BOUNDS)?.and_then(|s| {
         geometry::parse_saved_window(&s, geometry::TABS_MIN_WIDTH, geometry::TABS_MIN_HEIGHT)
     });
@@ -231,6 +239,11 @@ pub async fn open_tabs_window(app: &AppHandle, focus: bool) -> Result<()> {
         builder = builder.center();
     }
     let window = builder.build()?;
+    // 만드는 사이에 포스트잇으로 바뀌었으면 닫는다.
+    if state.view_mode() != ViewMode::Tabs {
+        let _ = window.destroy();
+        return Ok(());
+    }
     if let Some(w) = saved {
         let (monitors, primary) = monitor_areas(app);
         let (x, y) = geometry::ensure_visible(w.x, w.y, w.width, w.height, &monitors, &primary);
@@ -511,10 +524,11 @@ pub async fn restore(app: &AppHandle) -> Result<()> {
         db::get_setting(&conn, SETTING_INITIALIZED)?.is_none()
     };
     if first_run {
-        create_note(app, None).await?;
+        // 창을 띄우지 못해도 처음 실행 표시는 남긴다. 그러지 않으면 켤 때마다 빈 메모가 하나씩 늘어난다.
+        let created = create_note(app, None).await;
         let state = app.state::<AppState>();
         db::set_setting(&state.db(), SETTING_INITIALIZED, "1")?;
-        return Ok(());
+        return created;
     }
     if view_mode(app) == ViewMode::Tabs {
         return open_tabs_window(app, false).await;
@@ -611,40 +625,62 @@ fn is_editor(label: &str) -> bool {
     note_id_from_label(label).is_some() || label == TABS_LABEL
 }
 
+/// 저장 확인 결과.
+/// 저장했다고 답한 창은 그 뒤로 입력을 잠그고 기다린다. 답한 뒤에 친 글자가 저장되지 않은 채
+/// 창이 닫히거나 앱이 끝나지 않게 하려는 것이다. 창을 닫지 않기로 했으면 `release`로 풀어 준다.
+pub struct FlushResult {
+    request_id: u64,
+    /// 저장에 실패했다고 답한 창의 라벨.
+    pub failed: Vec<String>,
+    /// 시간 안에 답하지 않은 창의 라벨.
+    pub unanswered: Vec<String>,
+}
+
+impl FlushResult {
+    pub fn all_saved(&self) -> bool {
+        self.failed.is_empty() && self.unanswered.is_empty()
+    }
+
+    pub fn not_saved_count(&self) -> usize {
+        self.failed.len() + self.unanswered.len()
+    }
+
+    /// 잠근 입력을 푼다. 화면은 시간이 지나도 스스로 푼다.
+    pub fn release(&self, app: &AppHandle) {
+        let _ = app.emit(EVENT_FLUSH_RELEASE, self.request_id);
+    }
+}
+
+/// 저장 확인을 기다리는 시간.
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// 메모를 고치는 모든 창(메모 창, 탭 창)에 입력 중인 내용을 저장하라고 요청하고 응답을 기다린다.
-/// 저장에 실패했다고 답한 창의 라벨을 돌려준다. `strict`면 시간 안에 답하지 않은 창도 실패로 본다.
 /// 창이 응답하려면 이벤트 루프가 돌아야 하므로 별도 스레드에서 부른다.
-pub fn flush_all_editors(app: &AppHandle, timeout: Duration, strict: bool) -> Vec<String> {
+pub fn flush_all_editors(app: &AppHandle, timeout: Duration) -> FlushResult {
     let state = app.state::<AppState>();
     let mut waiting: Vec<String> =
         app.webview_windows().keys().filter(|label| is_editor(label)).cloned().collect();
-    if waiting.is_empty() {
-        return vec![];
-    }
     let (request_id, replies) = state.register_flush();
-    if app.emit(EVENT_FLUSH_REQUEST, request_id).is_err() {
-        state.finish_flush(request_id);
-        return vec![];
-    }
-    let deadline = Instant::now() + timeout;
-    let mut failed = vec![];
-    while !waiting.is_empty() {
-        let left = deadline.saturating_duration_since(Instant::now());
-        match replies.recv_timeout(left) {
-            Ok(reply) => {
-                waiting.retain(|l| l != &reply.label);
-                if !reply.ok {
-                    failed.push(reply.label);
+    let mut result = FlushResult { request_id, failed: vec![], unanswered: vec![] };
+    if !waiting.is_empty() && app.emit(EVENT_FLUSH_REQUEST, request_id).is_ok() {
+        let deadline = Instant::now() + timeout;
+        while !waiting.is_empty() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match replies.recv_timeout(left) {
+                Ok(reply) => {
+                    waiting.retain(|l| l != &reply.label);
+                    if !reply.ok {
+                        result.failed.push(reply.label);
+                    }
                 }
+                Err(_) => break,
             }
-            Err(_) => break,
         }
     }
+    // 요청을 보내지 못했으면 아무 창도 답하지 않은 것으로 본다.
+    result.unanswered = waiting;
     state.finish_flush(request_id);
-    if strict {
-        failed.extend(waiting);
-    }
-    failed
+    result
 }
 
 /// 보기 방식을 바꾼다. 열려 있는 창의 저장을 모두 확인한 뒤에만 창을 닫는다.
@@ -675,11 +711,21 @@ fn switch_now(app: &AppHandle, target: ViewMode) -> Result<()> {
     if state.view_mode() == target {
         return Ok(());
     }
-    let failed = flush_all_editors(app, Duration::from_secs(5), true);
-    if !failed.is_empty() {
-        eprintln!("저장을 확인하지 못한 창이 있어 보기 방식을 바꾸지 않습니다: {}개", failed.len());
+    let flush = flush_all_editors(app, FLUSH_TIMEOUT);
+    if !flush.all_saved() {
+        eprintln!("저장을 확인하지 못한 창이 있어 보기 방식을 바꾸지 않습니다: {}개", flush.not_saved_count());
+        flush.release(app);
         return Ok(());
     }
+    let switched = switch_windows(app, target);
+    // 바꾸다 실패해서 남은 창이 있으면 다시 쓸 수 있게 한다. 닫힌 창에는 아무 일도 없다.
+    flush.release(app);
+    switched
+}
+
+/// 저장을 확인한 뒤 창을 닫고 새 방식의 창을 연다.
+fn switch_windows(app: &AppHandle, target: ViewMode) -> Result<()> {
+    let state = app.state::<AppState>();
     state.flush_bounds();
     match target {
         ViewMode::Tabs => {
@@ -704,7 +750,10 @@ fn switch_now(app: &AppHandle, target: ViewMode) -> Result<()> {
             if let Some(window) = app.get_webview_window(TABS_LABEL) {
                 let _ = window.destroy();
             }
-            discard_blank_notes(app)?;
+            // 빈 메모를 지우지 못해도 메모 창은 띄운다. 창이 하나도 없는 채로 두지 않는다.
+            if let Err(e) = discard_blank_notes(app) {
+                eprintln!("빈 메모를 정리하지 못했습니다: {e}");
+            }
             notify_list(app);
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
@@ -718,26 +767,27 @@ fn switch_now(app: &AppHandle, target: ViewMode) -> Result<()> {
 }
 
 /// 트레이의 "종료". 모든 메모의 저장을 확인한 뒤 끝낸다.
-/// 저장에 실패한 메모가 있으면 끝내지 않는다. 그 메모 창에 오류가 표시된다.
+/// 저장에 실패했거나 답하지 않은 창이 있으면 끝내지 않는다. 저장에 실패한 메모 창에는 오류가 표시된다.
 pub fn quit(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
         let state = app.state::<AppState>();
         {
-            let mut quitting = crate::state::lock(&state.quitting);
+            let mut quitting = lock(&state.quitting);
             if *quitting {
                 return;
             }
             *quitting = true;
         }
-        let failed = flush_all_editors(&app, Duration::from_secs(5), false);
-        if failed.is_empty() {
+        let flush = flush_all_editors(&app, FLUSH_TIMEOUT);
+        if flush.all_saved() {
             state.flush_bounds();
             save_tabs_bounds(&app);
             app.exit(0);
         } else {
-            eprintln!("저장하지 못한 메모 창이 있어 종료하지 않습니다: {}개", failed.len());
-            *crate::state::lock(&state.quitting) = false;
+            eprintln!("저장을 확인하지 못한 창이 있어 종료하지 않습니다: {}개", flush.not_saved_count());
+            *lock(&state.quitting) = false;
+            flush.release(&app);
         }
     });
 }

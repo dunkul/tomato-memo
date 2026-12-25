@@ -2,6 +2,7 @@
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { api, NOTE_COLORS, NOTE_COLOR_NAMES, type NoteColor, type UnlistenFn } from "../api";
 import { AutoSaver } from "../autosave";
+import { answerFlushRequests } from "../flushGuard";
 import { titleOf } from "../markdown";
 import { createRichEditor, type RichEditor } from "../richEditor";
 
@@ -18,6 +19,8 @@ const title = ref("새 메모");
 const ready = ref(false);
 /** 숨기거나 휴지통으로 보내는 중. 이때는 입력을 막는다. */
 const closing = ref(false);
+/** 종료나 보기 방식을 바꾸려고 저장을 확인한 뒤. 창이 닫힐 때까지 입력을 막는다(flushGuard.ts). */
+const frozen = ref(false);
 const pickerOpen = ref(false);
 const failing = ref(false);
 const message = ref<string | null>(null);
@@ -29,8 +32,12 @@ function showError(text: string) {
   message.value = text;
 }
 
-// 불러오기 전과 닫는 중에는 입력을 막는다. 바로 막도록 sync로 둔다.
-watch([ready, closing], () => editor?.setLocked(!ready.value || closing.value), { flush: "sync" });
+// 불러오기 전, 닫는 중, 저장을 확인한 뒤에는 입력을 막는다. 바로 막도록 sync로 둔다.
+watch(
+  [ready, closing, frozen],
+  () => editor?.setLocked(!ready.value || closing.value || frozen.value),
+  { flush: "sync" },
+);
 
 onMounted(async () => {
   if (host.value) {
@@ -71,14 +78,14 @@ onMounted(async () => {
       }),
     );
     unlisteners.push(
-      await api.onFlushRequest(async (requestId) => {
-        let ok = true;
-        try {
-          await saver?.flush();
-        } catch {
-          ok = false;
-        }
-        await api.flushDone(requestId, ok).catch(() => {});
+      await answerFlushRequests({
+        endComposition: () => editor?.endComposition() ?? Promise.resolve(),
+        flush: () => (saver?.flush() ?? Promise.resolve()).then(
+          () => true,
+          () => false,
+        ),
+        lock: () => (frozen.value = true),
+        unlock: () => (frozen.value = false),
       }),
     );
   } catch (e) {
@@ -95,6 +102,8 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  // 화면을 다시 불러올 때(개발 중) 쓰던 글자를 저장한다. 이미 하던 저장은 dispose 뒤에도 끝까지 한다.
+  saver?.flush().catch(() => {});
   saver?.dispose();
   editor?.destroy();
   unlisteners.forEach((off) => off());
@@ -202,9 +211,10 @@ async function createNote() {
 
 <template>
   <div class="note" :class="[`color-${color}`, { collapsed }]">
+    <!-- 머리줄 단추는 눌러도 포커스를 가져가지 않는다. 누른 뒤에도 쓰던 자리에서 계속 쓴다. -->
     <header class="header" @mousedown="onHeaderMouseDown" @contextmenu="onHeaderContextMenu">
       <template v-if="!pickerOpen">
-        <button class="icon" title="새 메모" aria-label="새 메모" @click="createNote">
+        <button class="icon" title="새 메모" aria-label="새 메모" @mousedown.prevent @click="createNote">
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10" /></svg>
         </button>
         <div class="title">{{ collapsed ? title : "" }}</div>
@@ -214,24 +224,26 @@ async function createNote() {
           :title="pinned ? '항상 위 끄기' : '항상 위'"
           :aria-label="pinned ? '항상 위 끄기' : '항상 위'"
           :aria-pressed="pinned"
+          @mousedown.prevent
           @click="togglePinned"
         >
           <svg viewBox="0 0 16 16" aria-hidden="true">
             <path d="M6 2.5h4M7 2.5v4L4.5 9h7L9 6.5v-4M8 9v4.5" />
           </svg>
         </button>
-        <button class="icon" title="색" aria-label="색" @click="pickerOpen = true">
+        <button class="icon" title="색" aria-label="색" @mousedown.prevent @click="pickerOpen = true">
           <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="4.5" class="swatch-icon" /></svg>
         </button>
         <button
           class="icon"
           :title="collapsed ? '펼치기' : '접기'"
           :aria-label="collapsed ? '펼치기' : '접기'"
+          @mousedown.prevent
           @click="toggleCollapsed"
         >
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8h9" /></svg>
         </button>
-        <button class="icon" title="숨기기" aria-label="숨기기" :disabled="closing" @click="close('hide')">
+        <button class="icon" title="숨기기" aria-label="숨기기" :disabled="closing" @mousedown.prevent @click="close('hide')">
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" /></svg>
         </button>
       </template>
@@ -245,9 +257,10 @@ async function createNote() {
           :aria-checked="c === color"
           :title="NOTE_COLOR_NAMES[c]"
           :aria-label="NOTE_COLOR_NAMES[c]"
+          @mousedown.prevent
           @click="chooseColor(c)"
         />
-        <button class="icon picker-close" title="닫기" aria-label="닫기" @click="pickerOpen = false">
+        <button class="icon picker-close" title="닫기" aria-label="닫기" @mousedown.prevent @click="pickerOpen = false">
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" /></svg>
         </button>
       </div>

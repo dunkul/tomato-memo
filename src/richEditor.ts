@@ -18,7 +18,6 @@ import { autocompletion, type Completion, type CompletionContext, type Completio
 import { lineMarker, replaceMarker } from "./markdown";
 
 export interface RichEditor {
-  getDoc(): string;
   /** 다른 메모로 바꾼다. 되돌리기 기록도 비워서 앞 메모의 글자가 돌아오지 않게 한다. */
   setDoc(content: string): void;
   /** 잠그면 입력과 체크를 받지 않는다. 탭을 바꾸는 동안 쓴다. */
@@ -37,7 +36,6 @@ export interface RichEditorOptions {
 
 /** 이 줄의 체크 상자를 바꾼다. */
 function toggleTaskAt(view: EditorView, pos: number): void {
-  if (view.state.readOnly) return;
   const line = view.state.doc.lineAt(pos);
   const marker = lineMarker(line.text);
   if (marker?.kind !== "task") return;
@@ -98,7 +96,7 @@ const hidden = Decoration.replace({});
 const done = Decoration.mark({ class: "cm-task-done" });
 const headingLine = [1, 2, 3].map((level) => Decoration.line({ class: `cm-heading cm-h${level}` }));
 
-/** 보이는 줄마다 표시를 꾸민다. 커서가 표시 안에 있으면 그 표시는 글자 그대로 보여서 고칠 수 있다. */
+/** 보이는 줄마다 표시를 꾸민다. 표시는 한 글자처럼 건너뛴다. 고른 범위가 표시에 걸치면 그 표시는 글자 그대로 보인다. */
 const markdownLook = ViewPlugin.fromClass(
   class {
     decorations: DecorationSet = Decoration.none;
@@ -152,7 +150,7 @@ const markdownLook = ViewPlugin.fromClass(
 
 /** 커서가 표시 바로 뒤에 있는 목록 줄. 한글 조합 중이거나 여러 곳을 골랐으면 null. */
 function listLineAtCursor(view: EditorView) {
-  if (view.composing || view.state.readOnly) return null;
+  if (view.composing) return null;
   const sel = view.state.selection;
   if (sel.ranges.length !== 1 || !sel.main.empty) return null;
   const line = view.state.doc.lineAt(sel.main.head);
@@ -300,7 +298,6 @@ export function createRichEditor(parent: HTMLElement, options: RichEditorOptions
   const view = new EditorView({ parent, state: EditorState.create({ doc: "", extensions }) });
 
   return {
-    getDoc: () => view.state.doc.toString(),
     setDoc(content: string) {
       view.setState(EditorState.create({ doc: content, extensions }));
       view.scrollDOM.scrollTop = 0;

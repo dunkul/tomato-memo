@@ -16,7 +16,7 @@ window.addEventListener(
 // 입력란과 편집기에서는 잘라내기·복사·붙여넣기 메뉴를 쓴다. 다른 곳의 웹 메뉴는 막는다.
 window.addEventListener("contextmenu", (e) => {
   const target = e.target as HTMLElement | null;
-  if (!target?.closest("textarea, input, [contenteditable='true']")) e.preventDefault();
+  if (!target?.closest("input, [contenteditable='true']")) e.preventDefault();
 });
 
 // 창 라벨로 어떤 화면을 띄울지 정한다. 편집기가 큰 편이라 그 창의 화면만 불러온다.

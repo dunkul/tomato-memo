@@ -93,9 +93,25 @@ pub fn migrate(
         let name = format!("before-migration-v{current}-to-v{latest}-{now_ms}.db");
         backup::vacuum_into(conn, &backup_dir.join(name))?;
     }
-    for (index, sql) in migrations.iter().enumerate().skip(current as usize) {
+    // 표를 새로 만드는 마이그레이션(새 표 만들기, 옮기기, 옛 표 지우기, 이름 바꾸기)에서
+    // 외래 키가 켜져 있으면 옛 표를 지울 때 창 상태처럼 연결된 행까지 함께 지워진다.
+    // 마이그레이션 동안은 외래 키를 끄고, 단계마다 연결이 맞는지 확인한 뒤에만 저장한다.
+    // 이 설정은 트랜잭션 안에서 바꿀 수 없어서 밖에서 바꾼다.
+    let foreign_keys: bool = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+    conn.pragma_update(None, "foreign_keys", false)?;
+    let result = apply_migrations(conn, migrations, current);
+    conn.pragma_update(None, "foreign_keys", foreign_keys)?;
+    result
+}
+
+fn apply_migrations(conn: &mut Connection, migrations: &[&str], from: i64) -> Result<()> {
+    for (index, sql) in migrations.iter().enumerate().skip(from as usize) {
         let tx = conn.transaction()?;
         tx.execute_batch(sql)?;
+        // 저장하지 않고 돌아가면 tx가 사라지면서 이 단계가 모두 취소된다.
+        if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
+            return Err(Error::InvalidInput("마이그레이션 뒤 메모와 창 상태의 연결이 맞지 않습니다"));
+        }
         tx.pragma_update(None, "user_version", (index + 1) as i64)?;
         tx.commit()?;
     }
@@ -294,25 +310,24 @@ pub fn hide_note(conn: &mut Connection, id: &str) -> Result<HideOutcome> {
 /// 숨긴 메모를 모두 보이게 하고, 새로 보이게 된 메모의 id와 창 상태를 돌려준다.
 pub fn show_all(conn: &mut Connection) -> Result<Vec<(String, WindowState)>> {
     let tx = conn.transaction()?;
-    let ids: Vec<String> = {
+    let shown: Vec<(String, WindowState)> = {
         let mut stmt = tx.prepare(
-            "SELECT w.note_id FROM note_windows w JOIN notes n ON n.id = w.note_id
-             WHERE n.deleted_at IS NULL AND w.is_visible = 0",
+            "SELECT w.* FROM note_windows w JOIN notes n ON n.id = w.note_id
+             WHERE n.deleted_at IS NULL AND w.is_visible = 0
+             ORDER BY n.created_at",
         )?;
-        let rows = stmt.query_map([], |r| r.get(0))?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>("note_id")?, WindowState { is_visible: true, ..read_window(row)? }))
+        })?;
         rows.collect::<rusqlite::Result<_>>()?
     };
-    for id in &ids {
-        tx.execute("UPDATE note_windows SET is_visible = 1 WHERE note_id = ?1", [id])?;
-    }
+    tx.execute(
+        "UPDATE note_windows SET is_visible = 1
+         WHERE is_visible = 0 AND note_id IN (SELECT id FROM notes WHERE deleted_at IS NULL)",
+        [],
+    )?;
     tx.commit()?;
-    let mut result = Vec::with_capacity(ids.len());
-    for id in ids {
-        if let Some(win) = get_window(conn, &id)? {
-            result.push((id, win));
-        }
-    }
-    Ok(result)
+    Ok(shown)
 }
 
 /// 휴지통에 들어간 지 이만큼 지난 메모는 앱을 시작할 때 영구 삭제한다.
@@ -724,6 +739,45 @@ mod tests {
         assert!(migrate(&mut conn, &next, &backups, 1).is_err());
         assert_eq!(schema_version(&conn).unwrap(), MIGRATIONS.len() as i64);
         assert!(get_note(&conn, "a").unwrap().is_some());
+    }
+
+    /// 외래 키를 켠 연결에서, 부모 표를 새로 만드는 마이그레이션.
+    const FK_BASE: &str = "CREATE TABLE p (id TEXT PRIMARY KEY);
+         CREATE TABLE c (pid TEXT NOT NULL REFERENCES p(id) ON DELETE CASCADE);
+         INSERT INTO p VALUES ('a');
+         INSERT INTO c VALUES ('a');";
+
+    fn fk_conn() -> (tempfile::TempDir, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = Connection::open(dir.path().join("fk.db")).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        migrate(&mut conn, &[FK_BASE], &dir.path().join("backups"), 1).unwrap();
+        (dir, conn)
+    }
+
+    #[test]
+    fn rebuilding_a_parent_table_keeps_linked_rows() {
+        let (dir, mut conn) = fk_conn();
+        let rebuild = "CREATE TABLE p_new (id TEXT PRIMARY KEY, extra TEXT);
+             INSERT INTO p_new (id) SELECT id FROM p;
+             DROP TABLE p;
+             ALTER TABLE p_new RENAME TO p;";
+        migrate(&mut conn, &[FK_BASE, rebuild], &dir.path().join("backups"), 2).unwrap();
+        let linked: i64 = conn.query_row("SELECT count(*) FROM c", [], |r| r.get(0)).unwrap();
+        assert_eq!(linked, 1, "옛 표를 지울 때 연결된 행이 함께 지워지면 안 된다");
+        let on: bool = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
+        assert!(on, "끝나면 외래 키를 다시 켠다");
+    }
+
+    #[test]
+    fn migration_that_breaks_links_is_rolled_back() {
+        let (dir, mut conn) = fk_conn();
+        assert!(migrate(&mut conn, &[FK_BASE, "DELETE FROM p;"], &dir.path().join("backups"), 2).is_err());
+        assert_eq!(schema_version(&conn).unwrap(), 1);
+        let parents: i64 = conn.query_row("SELECT count(*) FROM p", [], |r| r.get(0)).unwrap();
+        assert_eq!(parents, 1);
+        let on: bool = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
+        assert!(on, "실패해도 외래 키를 다시 켠다");
     }
 
     #[test]
