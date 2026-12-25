@@ -74,6 +74,10 @@ npm run test:web     # 화면 쪽 테스트
 
 기획과 동작 규칙은 [docs/PLAN.md](docs/PLAN.md)에, 작업 규칙은 [CLAUDE.md](CLAUDE.md)에 있습니다.
 
+## 만든 방법
+
+이 프로그램은 Claude Code(Claude Opus 5.5)로 바이브 코딩해서 만들었습니다.
+
 ## 라이선스
 
 [MIT](LICENSE)
