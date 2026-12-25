@@ -10,7 +10,8 @@
     "tauri": "tauri",
     "app:dev": "tauri dev --config src-tauri/tauri.dev.conf.json",
     "app:build": "tauri build",
-    "test": "cargo test --manifest-path src-tauri/Cargo.toml"
+    "test": "cargo test --manifest-path src-tauri/Cargo.toml",
+    "test:web": "node --test \"tests/web/**/*.test.ts\""
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

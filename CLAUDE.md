@@ -38,6 +38,7 @@ npm install
 npm run app:dev      # 개발 실행. tauri.dev.conf.json의 개발용 식별자를 쓴다
 npm run app:build    # 설치 파일 만들기 (배포용 식별자)
 npm test             # = cargo test --manifest-path src-tauri/Cargo.toml
+npm run test:web     # 화면 쪽 순수 함수 테스트 (tests/web, node --test)
 npm run build        # 화면 타입 검사와 빌드
 ```
 

@@ -96,12 +96,3 @@ export class AutoSaver {
     this.retryTimer = undefined;
   }
 }
-
-/** 비어 있지 않은 첫 줄이 제목이다. 없으면 "새 메모". */
-export function titleOf(content: string): string {
-  for (const line of content.split("\n")) {
-    const trimmed = line.trim();
-    if (trimmed) return trimmed;
-  }
-  return "새 메모";
-}

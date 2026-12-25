@@ -23,7 +23,7 @@ struct TrayItems {
 }
 
 pub fn create(app: &AppHandle) -> tauri::Result<()> {
-    // "설정"은 5단계에서 설정 화면과 함께 넣는다.
+    // "설정"은 6단계에서 설정 화면과 함께 넣는다.
     let items = TrayItems {
         view_tabs: CheckMenuItem::with_id(app, VIEW_TABS, "탭 창으로 보기", true, false, None::<&str>)?,
         show_all: MenuItem::with_id(app, SHOW_ALL, "모두 보이기", true, None::<&str>)?,

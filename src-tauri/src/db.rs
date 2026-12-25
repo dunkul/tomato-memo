@@ -341,19 +341,44 @@ pub struct NoteSummary {
     pub is_visible: bool,
 }
 
-/// 비어 있지 않은 첫 줄이 제목이다. 없으면 "새 메모". 화면의 `titleOf`와 같은 규칙이다.
+/// 줄 앞의 꾸밈 표시(`# `, `- `, `- [ ] `)를 뺀 글자. 화면의 `plainLine`과 같은 규칙이다.
+pub fn plain_line(line: &str) -> &str {
+    let line = line.trim();
+    let hashes = line.bytes().take_while(|&b| b == b'#').count();
+    let after_hashes = &line[hashes..];
+    if (1..=3).contains(&hashes) && (after_hashes.is_empty() || after_hashes.starts_with([' ', '\t'])) {
+        return after_hashes.trim_start();
+    }
+    if line == "-" || line == "*" {
+        return "";
+    }
+    let Some(rest) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) else {
+        return line;
+    };
+    let rest = rest.trim_start();
+    for mark in ["[ ]", "[x]", "[X]"] {
+        if let Some(text) = rest.strip_prefix(mark) {
+            if text.is_empty() || text.starts_with([' ', '\t']) {
+                return text.trim_start();
+            }
+        }
+    }
+    rest
+}
+
+/// 표시를 빼고도 글자가 남는 첫 줄이 제목이다. 없으면 "새 메모". 화면의 `titleOf`와 같은 규칙이다.
 pub fn title_of(content: &str) -> String {
     content
         .split('\n')
-        .map(str::trim)
+        .map(plain_line)
         .find(|line| !line.is_empty())
         .unwrap_or("새 메모")
         .to_string()
 }
 
-/// 제목 줄 다음 내용을 한 줄로 줄인 미리보기.
+/// 제목 줄 다음 내용을 한 줄로 줄인 미리보기. 줄 앞의 표시는 뺀다.
 pub fn preview_of(content: &str) -> String {
-    let mut lines = content.split('\n').skip_while(|line| line.trim().is_empty());
+    let mut lines = content.split('\n').map(plain_line).skip_while(|line| line.is_empty());
     lines.next(); // 제목 줄
     let mut preview = String::new();
     for word in lines.flat_map(str::split_whitespace) {
@@ -923,6 +948,20 @@ mod tests {
         assert_eq!(preview_of("제목만"), "");
         let long = format!("제목\n{}", "가".repeat(500));
         assert_eq!(preview_of(&long).chars().count(), PREVIEW_CHARS);
+    }
+
+    #[test]
+    fn title_and_preview_drop_line_markers() {
+        assert_eq!(title_of("# 오늘 할 일\n- [ ] 우유"), "오늘 할 일");
+        assert_eq!(title_of("- [ ]\n- [x] 은행 가기"), "은행 가기");
+        assert_eq!(title_of("  * 점 목록"), "점 목록");
+        assert_eq!(title_of("#\n#해시태그"), "#해시태그");
+        assert_eq!(title_of("#### 네 개"), "#### 네 개");
+        assert_eq!(title_of("-붙여 쓴 줄"), "-붙여 쓴 줄");
+        assert_eq!(title_of("- [y] 아님"), "[y] 아님");
+        assert_eq!(title_of("- [x]붙음"), "[x]붙음");
+        assert_eq!(title_of("- \n- [ ] "), "새 메모");
+        assert_eq!(preview_of("# 할 일\n- [ ] 우유\r\n  - [x] 달걀\n* 빵"), "우유 달걀 빵");
     }
 
     #[test]
