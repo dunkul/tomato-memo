@@ -1,12 +1,18 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
 import { api, type NoteSummary, type UnlistenFn } from "../api";
+import SettingsPage from "../components/SettingsPage.vue";
 
 // 목록에서는 메모를 편집하지 않는다. 편집은 메모 창 한 곳에서만 한다.
 
-type Tab = "notes" | "trash";
+type Tab = "notes" | "trash" | "settings";
+const TABS: readonly string[] = ["notes", "trash", "settings"];
 
-const tab = ref<Tab>("notes");
+function asTab(value: string): Tab {
+  return TABS.includes(value) ? (value as Tab) : "notes";
+}
+
+const tab = ref<Tab>(asTab(api.initialListTab()));
 const query = ref("");
 // 목록은 통째로 바꾸기만 한다. 항목마다 반응형으로 감싸지 않아서 다시 불러올 때 가볍다.
 const items = shallowRef<NoteSummary[]>([]);
@@ -18,9 +24,11 @@ const search = ref<HTMLInputElement | null>(null);
 let requestSeq = 0;
 let searchTimer: number | undefined;
 let reloadTimer: number | undefined;
-let unlisten: UnlistenFn | null = null;
+const unlisteners: UnlistenFn[] = [];
 
 async function load() {
+  // 설정 탭에는 메모 목록이 없다. 다른 탭으로 돌아오면 그때 읽는다.
+  if (tab.value === "settings") return;
   const seq = ++requestSeq;
   try {
     const result = await api.listNotes(query.value, tab.value === "trash");
@@ -41,17 +49,18 @@ function scheduleReload(delay: number) {
 onMounted(async () => {
   await load();
   try {
-    unlisten = await api.onNotesChanged(() => scheduleReload(150));
+    unlisteners.push(await api.onNotesChanged(() => scheduleReload(150)));
+    unlisteners.push(await api.onListTab((next) => switchTab(asTab(next))));
   } catch (e) {
     message.value = `메모가 바뀌어도 목록에 반영되지 않습니다. ${e}`;
   }
   await api.windowReady().catch(() => {});
   await nextTick();
-  search.value?.focus();
+  if (tab.value !== "settings") search.value?.focus();
 });
 
 onBeforeUnmount(() => {
-  unlisten?.();
+  unlisteners.forEach((off) => off());
   window.clearTimeout(searchTimer);
   window.clearTimeout(reloadTimer);
 });
@@ -128,6 +137,7 @@ function emptyText(): string {
 
 <template>
   <div class="list">
+    <!-- 메모는 글자 탭으로 왼쪽에, 휴지통과 설정은 아이콘 탭으로 오른쪽 끝에 둔다. -->
     <nav class="tabs" role="tablist">
       <button
         role="tab"
@@ -138,17 +148,41 @@ function emptyText(): string {
       >
         메모
       </button>
+      <span class="tabs-gap" />
       <button
         role="tab"
-        class="tab"
+        class="tab icon-tab"
         :class="{ active: tab === 'trash' }"
         :aria-selected="tab === 'trash'"
+        title="휴지통"
+        aria-label="휴지통"
         @click="switchTab('trash')"
       >
-        휴지통
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5M7 7v4M9 7v4" />
+        </svg>
+      </button>
+      <button
+        role="tab"
+        class="tab icon-tab"
+        :class="{ active: tab === 'settings' }"
+        :aria-selected="tab === 'settings'"
+        title="설정"
+        aria-label="설정"
+        @click="switchTab('settings')"
+      >
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <path
+            d="M12.77 6.51 L14.50 6.84 L14.50 9.16 L12.77 9.49 L12.43 10.33 L13.41 11.78 L11.78 13.41 L10.33 12.43 L9.49 12.77 L9.16 14.50 L6.84 14.50 L6.51 12.77 L5.67 12.43 L4.22 13.41 L2.59 11.78 L3.57 10.33 L3.23 9.49 L1.50 9.16 L1.50 6.84 L3.23 6.51 L3.57 5.67 L2.59 4.22 L4.22 2.59 L5.67 3.57 L6.51 3.23 L6.84 1.50 L9.16 1.50 L9.49 3.23 L10.33 3.57 L11.78 2.59 L13.41 4.22 L12.43 5.67 Z"
+          />
+          <circle cx="8" cy="8" r="2.1" />
+        </svg>
       </button>
     </nav>
 
+    <SettingsPage v-if="tab === 'settings'" />
+    <!-- 설정 탭에 있는 동안에도 검색어가 남도록 숨기기만 한다. -->
+    <div v-show="tab !== 'settings'" class="pane">
     <div class="search">
       <input
         ref="search"
@@ -204,6 +238,7 @@ function emptyText(): string {
     <p v-else-if="loaded" class="empty">{{ emptyText() }}</p>
 
     <footer v-if="tab === 'trash'" class="footer">휴지통의 메모는 30일이 지나면 자동으로 지워집니다.</footer>
+    </div>
   </div>
 </template>
 
@@ -235,6 +270,38 @@ function emptyText(): string {
 .tab.active {
   color: var(--ink);
   border-bottom-color: var(--tab-mark);
+}
+
+.tabs-gap {
+  flex: 1;
+}
+
+.icon-tab {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  padding: 6px 0;
+}
+
+.icon-tab svg {
+  width: 18px;
+  height: 18px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.tab:hover {
+  color: var(--ink);
+}
+
+.pane {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
 }
 
 .tab:active {

@@ -1,6 +1,7 @@
 //! OS별 코드. 다른 곳에서는 이 모듈의 함수만 부른다.
 
 use crate::backup::LocalTime;
+use std::path::Path;
 use tauri::{Manager, WebviewWindow};
 
 #[cfg(windows)]
@@ -38,3 +39,62 @@ pub fn local_time(unix_ms: i64) -> LocalTime {
     }
     LocalTime::utc(unix_ms)
 }
+
+/// 탐색기로 폴더를 연다.
+#[cfg(windows)]
+pub fn open_folder(path: &Path) -> std::io::Result<()> {
+    std::process::Command::new("explorer").arg(path).spawn().map(|_| ())
+}
+
+#[cfg(not(windows))]
+pub fn open_folder(_path: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// 자동 실행에 등록할 명령줄. 지금 실행 중인 프로그램이다.
+fn autostart_command() -> std::io::Result<String> {
+    Ok(format!("\"{}\"", std::env::current_exe()?.display()))
+}
+
+/// Windows에 로그인할 때 자동으로 실행하도록 등록되어 있는지. `name`은 앱마다 다른 등록 이름이다.
+#[cfg(windows)]
+pub fn autostart_enabled(name: &str) -> bool {
+    windows::read_run_value(windows::RUN_KEY, name).is_some()
+}
+
+#[cfg(not(windows))]
+pub fn autostart_enabled(_name: &str) -> bool {
+    false
+}
+
+/// 로그인할 때 자동 실행을 켜거나 끈다. 켤 때는 지금 실행 중인 프로그램을 등록한다.
+#[cfg(windows)]
+pub fn set_autostart(name: &str, enabled: bool) -> std::io::Result<()> {
+    if enabled {
+        windows::write_run_value(windows::RUN_KEY, name, &autostart_command()?)
+    } else {
+        windows::delete_run_value(windows::RUN_KEY, name)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_autostart(_name: &str, _enabled: bool) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// 자동 실행이 켜져 있는데 등록된 경로가 지금 프로그램과 다르면 고친다. 설치 위치가 바뀐 경우다.
+#[cfg(windows)]
+pub fn refresh_autostart(name: &str) {
+    let (Some(registered), Ok(current)) = (windows::read_run_value(windows::RUN_KEY, name), autostart_command())
+    else {
+        return;
+    };
+    if !registered.eq_ignore_ascii_case(&current) {
+        if let Err(e) = windows::write_run_value(windows::RUN_KEY, name, &current) {
+            eprintln!("자동 실행 경로를 고치지 못했습니다: {e}");
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn refresh_autostart(_name: &str) {}

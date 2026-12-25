@@ -155,6 +155,37 @@ pub async fn restore_note(app: AppHandle, state: State<'_, AppState>, id: String
 }
 
 /// 휴지통의 메모를 영구 삭제한다. 확인 창에서 삭제를 고른 경우에만 지우고 `true`를 돌려준다.
+/// 설정 화면의 "지금 백업".
+#[tauri::command]
+pub async fn backup_now(state: State<'_, AppState>) -> Result<()> {
+    state.backup_now()
+}
+
+/// 백업 폴더를 탐색기로 연다. 아직 없으면 만든다.
+#[tauri::command]
+pub async fn open_backup_folder(state: State<'_, AppState>) -> Result<()> {
+    std::fs::create_dir_all(state.backup_dir())?;
+    crate::platform::open_folder(state.backup_dir())?;
+    Ok(())
+}
+
+/// 자동 실행에 쓰는 이름. 개발 빌드와 배포 빌드가 서로 덮어쓰지 않게 앱 식별자를 쓴다.
+fn autostart_name(app: &AppHandle) -> String {
+    app.config().identifier.clone()
+}
+
+#[tauri::command]
+pub async fn get_autostart(app: AppHandle) -> Result<bool> {
+    Ok(crate::platform::autostart_enabled(&autostart_name(&app)))
+}
+
+/// Windows에 로그인할 때 자동으로 실행할지 정한다.
+#[tauri::command]
+pub async fn set_autostart(app: AppHandle, enabled: bool) -> Result<()> {
+    crate::platform::set_autostart(&autostart_name(&app), enabled)?;
+    Ok(())
+}
+
 /// 복원할 수 있는 백업. 최근 것부터.
 #[tauri::command]
 pub async fn list_backups(state: State<'_, AppState>) -> Result<Vec<crate::backup::BackupFile>> {
@@ -208,6 +239,10 @@ pub async fn export_notes(window: WebviewWindow, state: State<'_, AppState>) -> 
     let parent = picked.into_path().map_err(|_| Error::InvalidInput("고른 폴더의 경로를 읽을 수 없습니다"))?;
     let notes = db::all_notes(&state.db())?;
     let report = export::export(&notes, &parent, crate::platform::local_time(now_ms()))?;
+    // 내보낸 폴더를 바로 보여 준다. 열지 못해도 내보내기는 끝났다.
+    if let Err(e) = crate::platform::open_folder(&report.folder) {
+        eprintln!("내보낸 폴더를 열지 못했습니다: {e}");
+    }
     Ok(Some(ExportResult {
         folder: report.folder.display().to_string(),
         written: report.written,

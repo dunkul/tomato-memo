@@ -13,6 +13,7 @@ const OPEN_LIST: &str = "open-list";
 const SHOW_ALL: &str = "show-all";
 const HIDE_ALL: &str = "hide-all";
 const VIEW_TABS: &str = "view-tabs";
+const SETTINGS: &str = "settings";
 const QUIT: &str = "quit";
 
 /// 보기 방식에 따라 바뀌는 메뉴 항목.
@@ -23,7 +24,6 @@ struct TrayItems {
 }
 
 pub fn create(app: &AppHandle) -> tauri::Result<()> {
-    // "설정"은 6단계에서 설정 화면과 함께 넣는다.
     let items = TrayItems {
         view_tabs: CheckMenuItem::with_id(app, VIEW_TABS, "탭 창으로 보기", true, false, None::<&str>)?,
         show_all: MenuItem::with_id(app, SHOW_ALL, "모두 보이기", true, None::<&str>)?,
@@ -39,6 +39,7 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
             &PredefinedMenuItem::separator(app)?,
             &items.view_tabs,
             &PredefinedMenuItem::separator(app)?,
+            &MenuItem::with_id(app, SETTINGS, "설정", true, None::<&str>)?,
             &MenuItem::with_id(app, QUIT, "종료", true, None::<&str>)?,
         ],
     )?;
@@ -90,9 +91,14 @@ pub fn open_main(app: &AppHandle) {
 }
 
 pub fn open_list(app: &AppHandle) {
+    open_list_tab(app, None);
+}
+
+/// 목록 창을 `tab` 탭으로 연다. 없으면 지금 탭 그대로다.
+fn open_list_tab(app: &AppHandle, tab: Option<&'static str>) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        if let Err(e) = windows::open_list_window(&app).await {
+        if let Err(e) = windows::open_list_window(&app, tab).await {
             eprintln!("목록 창을 열 수 없습니다: {e}");
         }
     });
@@ -134,6 +140,7 @@ pub fn on_menu_event(app: &AppHandle, event: MenuEvent) {
             };
             windows::switch_view_mode(&app, target);
         }
+        SETTINGS => open_list_tab(&app, Some(windows::LIST_TAB_SETTINGS)),
         QUIT => windows::quit(&app),
         _ => {}
     }

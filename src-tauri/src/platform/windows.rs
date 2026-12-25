@@ -151,6 +151,84 @@ pub fn local_time(unix_ms: i64) -> Option<crate::backup::LocalTime> {
     })
 }
 
+/// 로그인할 때 실행할 프로그램을 적는 곳. 이 사용자에게만 해당하므로 관리자 권한이 필요 없다.
+pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn win32_result(code: windows::Win32::Foundation::WIN32_ERROR) -> std::io::Result<()> {
+    if code == windows::Win32::Foundation::ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(std::io::Error::from_raw_os_error(code.0 as i32))
+    }
+}
+
+/// HKEY_CURRENT_USER\`subkey`의 글자 값. 없으면 None.
+pub fn read_run_value(subkey: &str, name: &str) -> Option<String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+    let (key, value) = (wide(subkey), wide(name));
+    let mut size = 0u32;
+    unsafe {
+        let found = RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(key.as_ptr()),
+            PCWSTR(value.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut size),
+        );
+        win32_result(found).ok()?;
+        let mut buffer = vec![0u16; (size as usize).div_ceil(2)];
+        let read = RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(key.as_ptr()),
+            PCWSTR(value.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buffer.as_mut_ptr().cast()),
+            Some(&mut size),
+        );
+        win32_result(read).ok()?;
+        let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+        Some(String::from_utf16_lossy(&buffer[..len]))
+    }
+}
+
+pub fn write_run_value(subkey: &str, name: &str, data: &str) -> std::io::Result<()> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ};
+    let (key, value, data) = (wide(subkey), wide(name), wide(data));
+    let bytes = (data.len() * 2) as u32;
+    win32_result(unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(key.as_ptr()),
+            PCWSTR(value.as_ptr()),
+            REG_SZ.0,
+            Some(data.as_ptr().cast()),
+            bytes,
+        )
+    })
+}
+
+/// 값을 지운다. 원래 없었으면 그대로 성공이다.
+pub fn delete_run_value(subkey: &str, name: &str) -> std::io::Result<()> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+    use windows::Win32::System::Registry::{RegDeleteKeyValueW, HKEY_CURRENT_USER};
+    let (key, value) = (wide(subkey), wide(name));
+    let code = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), PCWSTR(value.as_ptr())) };
+    if code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND {
+        return Ok(());
+    }
+    win32_result(code)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,5 +254,24 @@ mod tests {
     #[test]
     fn local_time_refuses_times_before_1970() {
         assert_eq!(local_time(-1), None);
+    }
+
+    /// 진짜 자동 실행 목록(Run)이 아니라 시험용 키에 쓰고, 끝나면 키를 통째로 지운다.
+    #[test]
+    fn registry_values_round_trip_in_a_test_key() {
+        use windows::core::PCWSTR;
+        use windows::Win32::System::Registry::{RegDeleteTreeW, HKEY_CURRENT_USER};
+        let subkey = format!(r"Software\kr.xingxing.memo.test-{}", std::process::id());
+        let name = "kr.xingxing.memo.test";
+        assert_eq!(read_run_value(&subkey, name), None);
+        delete_run_value(&subkey, name).expect("없는 값을 지워도 성공이다");
+        write_run_value(&subkey, name, r#""C:\경로 있음\tomato-memo.exe""#).unwrap();
+        assert_eq!(read_run_value(&subkey, name).as_deref(), Some(r#""C:\경로 있음\tomato-memo.exe""#));
+        delete_run_value(&subkey, name).unwrap();
+        assert_eq!(read_run_value(&subkey, name), None);
+        let key = wide(&subkey);
+        unsafe {
+            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()));
+        }
     }
 }

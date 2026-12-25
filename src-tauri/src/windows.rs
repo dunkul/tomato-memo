@@ -31,6 +31,10 @@ pub const EVENT_FLUSH_RELEASE: &str = "note:flush-release";
 pub const EVENT_NOTES_CHANGED: &str = "notes-changed";
 pub const EVENT_TABS_SELECT: &str = "tabs:select";
 pub const EVENT_TABS_MENU: &str = "tabs:menu";
+/// 목록 창에서 열 탭. 이미 열린 목록 창에 보낸다.
+pub const EVENT_LIST_TAB: &str = "list:tab";
+/// 목록 창의 설정 탭.
+pub const LIST_TAB_SETTINGS: &str = "settings";
 
 /// 메모 창에 보내는 요청. `label`이 없으면 모든 메모 창이 대상이다.
 #[derive(Debug, Clone, Serialize)]
@@ -192,9 +196,12 @@ fn show_later_if_not_ready(window: &WebviewWindow) {
     });
 }
 
-/// 목록 창을 띄운다. 이미 열려 있으면 앞으로 가져온다.
-pub async fn open_list_window(app: &AppHandle) -> Result<()> {
+/// 목록 창을 띄운다. 이미 열려 있으면 앞으로 가져온다. `tab`이 있으면 그 탭을 연다.
+pub async fn open_list_window(app: &AppHandle, tab: Option<&'static str>) -> Result<()> {
     if let Some(existing) = app.get_webview_window(LIST_LABEL) {
+        if let Some(tab) = tab {
+            let _ = app.emit_to(LIST_LABEL, EVENT_LIST_TAB, tab);
+        }
         return bring_back(&existing, true);
     }
     let state = app.state::<AppState>();
@@ -206,6 +213,8 @@ pub async fn open_list_window(app: &AppHandle) -> Result<()> {
         .center()
         .maximizable(false)
         .visible(false)
+        // 처음 열 탭을 화면이 시작할 때 읽게 한다. `tab`은 이 파일의 상수뿐이다.
+        .initialization_script(format!("window.__tomatoListTab = {:?};", tab.unwrap_or("notes")))
         .build()?;
     show_later_if_not_ready(&window);
     Ok(())

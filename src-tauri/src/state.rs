@@ -88,6 +88,14 @@ impl AppState {
         }
     }
 
+    /// 지금 백업한다. 설정 화면의 "지금 백업". 오래된 자동 백업은 14개만 남긴다.
+    pub fn backup_now(&self) -> crate::error::Result<()> {
+        let now = crate::platform::local_time(crate::windows::now_ms());
+        backup::create(&self.db(), &self.backup_dir, now)?;
+        lock(&self.backup_check).done_day = Some(now.day_key());
+        Ok(())
+    }
+
     pub fn backup_dir(&self) -> &Path {
         &self.backup_dir
     }

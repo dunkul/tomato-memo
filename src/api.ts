@@ -1,4 +1,5 @@
 // Rust 명령과 Tauri 창 API는 이 파일에서만 부른다.
+import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -136,6 +137,15 @@ export const api = {
   listBackups: () => invoke<BackupFile[]>("list_backups"),
   /** 확인 창을 띄우고, 복원했으면 true. 메모 창은 닫혔다가 다시 열린다. */
   restoreBackup: (name: string) => invoke<boolean>("restore_backup", { name }),
+  backupNow: () => invoke<void>("backup_now"),
+  openBackupFolder: () => invoke<void>("open_backup_folder"),
+  getAutostart: () => invoke<boolean>("get_autostart"),
+  setAutostart: (enabled: boolean) => invoke<void>("set_autostart", { enabled }),
+  appVersion: () => getVersion(),
+  /** 목록 창을 처음 열 때 고를 탭. Rust가 창을 만들며 넣어 둔다. */
+  initialListTab: (): string => (window as { __tomatoListTab?: string }).__tomatoListTab ?? "notes",
+  /** 이미 열린 목록 창에서 이 탭을 열라는 요청. 트레이의 "설정"이 보낸다. */
+  onListTab: (handler: (tab: string) => void) => listen<string>("list:tab", (e) => handler(e.payload)),
   onNotesChanged: (handler: () => void) => listen<null>("notes-changed", () => handler()),
 
   // 탭 창. 여러 메모를 다루므로 메모 id를 넘긴다.

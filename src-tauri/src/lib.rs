@@ -43,6 +43,7 @@ pub fn run() {
             // 창을 띄우기 전에 오늘 백업을 만든다. 오늘 것이 이미 있으면 바로 넘어간다.
             app.state::<AppState>().backup_if_due();
             tray::create(app.handle())?;
+            platform::refresh_autostart(identifier);
 
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -73,6 +74,10 @@ pub fn run() {
             commands::export_notes,
             commands::list_backups,
             commands::restore_backup,
+            commands::backup_now,
+            commands::open_backup_folder,
+            commands::get_autostart,
+            commands::set_autostart,
             commands::tabs_list,
             commands::tabs_get_note,
             commands::tabs_save,
