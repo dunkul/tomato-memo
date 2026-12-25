@@ -1,40 +1,36 @@
-// 꾸며 보이기 순수 함수 테스트. `npm run test:web`으로 돌린다.
+// 줄 앞 표시를 읽는 순수 함수 테스트. `npm run test:web`으로 돌린다.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { lineEndOffset, parseLines, plainLine, titleOf, toggleTask } from "../../src/markdown.ts";
+import { lineMarker, plainLine, replaceMarker, titleOf } from "../../src/markdown.ts";
 
-test("줄 앞의 표시를 읽는다", () => {
-  const lines = parseLines("# 오늘\n- [ ] 우유\n  - [x] 달걀\n* 빵\n그냥 글\n\n#해시태그\n#### 넷");
-  assert.deepEqual(
-    lines.map((l) => [l.kind, l.text]),
-    [
-      ["heading", "오늘"],
-      ["task", "우유"],
-      ["task", "달걀"],
-      ["bullet", "빵"],
-      ["text", "그냥 글"],
-      ["text", ""],
-      ["text", "#해시태그"],
-      ["text", "#### 넷"],
-    ],
-  );
-  const egg = lines[2];
-  assert.equal(egg.kind === "task" && egg.checked && egg.indent, 1);
-  const milk = lines[1];
-  assert.equal(milk.kind === "task" && milk.checked, false);
-});
-
-test("표시가 없는 줄은 앞 공백과 줄바꿈 글자 말고는 그대로다", () => {
-  const lines = parseLines("  들여 쓴 글\r\n끝");
-  assert.equal(lines[0].text, "  들여 쓴 글");
-  assert.equal(lines[0].raw, "  들여 쓴 글\r");
+test("줄 앞 표시의 자리를 찾는다", () => {
+  assert.deepEqual(lineMarker("# 오늘"), { kind: "heading", from: 0, to: 2, level: 1 });
+  assert.deepEqual(lineMarker("## 제목"), { kind: "heading", from: 0, to: 3, level: 2 });
+  assert.deepEqual(lineMarker("  - [x]  달걀"), { kind: "task", from: 2, to: 9, checked: true, boxAt: 4 });
+  assert.deepEqual(lineMarker("- [ ]"), { kind: "task", from: 0, to: 5, checked: false, boxAt: 2 });
+  assert.deepEqual(lineMarker("\t* [X] 끝"), { kind: "task", from: 1, to: 7, checked: true, boxAt: 3 });
+  assert.deepEqual(lineMarker("* 빵\r"), { kind: "bullet", from: 0, to: 2 });
+  assert.deepEqual(lineMarker("-   여러 칸"), { kind: "bullet", from: 0, to: 4 });
+  assert.deepEqual(lineMarker(" -"), { kind: "bullet", from: 1, to: 2 });
 });
 
 test("표시처럼 보여도 규칙에 맞지 않으면 꾸미지 않는다", () => {
-  assert.equal(parseLines("-붙여 씀")[0].kind, "text");
-  assert.equal(parseLines("- [x]붙음")[0].kind, "bullet");
-  assert.equal(parseLines("- [y] 아님")[0].kind, "bullet");
-  assert.equal(parseLines("1. 번호")[0].kind, "text");
+  assert.equal(lineMarker("그냥 글"), null);
+  assert.equal(lineMarker(""), null);
+  assert.equal(lineMarker("#해시태그"), null);
+  assert.equal(lineMarker("#### 넷"), null);
+  assert.equal(lineMarker("-붙여 씀"), null);
+  assert.equal(lineMarker("1. 번호"), null);
+  assert.equal(lineMarker("- [x]붙음")?.kind, "bullet");
+  assert.equal(lineMarker("- [y] 아님")?.kind, "bullet");
+});
+
+test("표시 자리 뒤의 글자는 plainLine과 같다", () => {
+  for (const raw of ["# 오늘", "- [ ] 우유", "\t* [X] 끝", "-   여러 칸", "### ", "  - [x]  달걀  "]) {
+    const marker = lineMarker(raw);
+    assert.ok(marker, raw);
+    assert.equal(raw.slice(marker.to).trim(), plainLine(raw), raw);
+  }
 });
 
 test("제목은 Rust title_of와 같은 규칙이다", () => {
@@ -53,28 +49,12 @@ test("제목은 Rust title_of와 같은 규칙이다", () => {
   assert.equal(plainLine("  - [X] 끝  "), "끝");
 });
 
-test("체크 상자는 상자 안 글자 하나만 바꾼다", () => {
-  const content = "할 일\r\n  - [ ]  우유\r\n* [X] 달걀";
-  const lines = parseLines(content);
-  const on = toggleTask(content, 1, lines[1].raw);
-  assert.equal(on, "할 일\r\n  - [x]  우유\r\n* [X] 달걀");
-  const off = toggleTask(content, 2, lines[2].raw);
-  assert.equal(off, "할 일\r\n  - [ ]  우유\r\n* [ ] 달걀");
-  assert.equal(toggleTask("- [ ]", 0, "- [ ]"), "- [x]");
-});
-
-test("그사이 바뀐 줄이나 체크 상자가 아닌 줄은 바꾸지 않는다", () => {
-  assert.equal(toggleTask("- [ ] 우유 사기", 0, "- [ ] 우유"), null);
-  assert.equal(toggleTask("- 우유", 0, "- 우유"), null);
-  assert.equal(toggleTask("- [ ]붙음", 0, "- [ ]붙음"), null);
-  assert.equal(toggleTask("한 줄", 3, "한 줄"), null);
-});
-
-test("줄 끝 위치를 찾는다", () => {
-  const content = "첫 줄\r\n둘\n\n넷";
-  assert.equal(lineEndOffset(content, 0), 3);
-  assert.equal(lineEndOffset(content, 1), 6);
-  assert.equal(lineEndOffset(content, 2), 7);
-  assert.equal(lineEndOffset(content, 3), 9);
-  assert.equal(lineEndOffset(content, 9), content.length);
+test("슬래시 메뉴는 줄의 표시만 바꾸고 글자는 그대로 둔다", () => {
+  assert.deepEqual(replaceMarker("", 0, "- [ ] "), { line: "- [ ] ", caret: 6 });
+  assert.deepEqual(replaceMarker("장보기 ", 4, "# "), { line: "# 장보기 ", caret: 6 });
+  assert.deepEqual(replaceMarker("  - 우유", 4, "- [ ] "), { line: "  - [ ] 우유", caret: 8 });
+  assert.deepEqual(replaceMarker("## 제목", 3, "- "), { line: "- 제목", caret: 2 });
+  assert.deepEqual(replaceMarker("- [x] 끝\r", 6, "### "), { line: "### 끝\r", caret: 4 });
+  // 커서가 표시 안에 있었으면 글자 맨 앞으로 간다.
+  assert.deepEqual(replaceMarker("- [ ] 일", 2, "# "), { line: "# 일", caret: 2 });
 });

@@ -1,14 +1,16 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref } from "vue";
+import { nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { api, NOTE_COLORS, NOTE_COLOR_NAMES, type NoteColor, type UnlistenFn } from "../api";
 import { AutoSaver } from "../autosave";
-import { lineEndOffset, titleOf, toggleTask } from "../markdown";
-import MemoView from "../components/MemoView.vue";
+import { titleOf } from "../markdown";
+import { createRichEditor, type RichEditor } from "../richEditor";
 
 const label = api.currentLabel();
 
-// textarea 값은 Vue가 관리하지 않는다. 처음 한 번만 넣고, 그 뒤로는 읽기만 한다.
-const textarea = ref<HTMLTextAreaElement | null>(null);
+// 편집기는 쓰는 동안 꾸밈이 바로 보이는 CodeMirror다(richEditor.ts).
+// 편집기 내용은 Vue가 관리하지 않는다. 처음 한 번만 넣고, 그 뒤로는 읽기만 한다.
+const host = ref<HTMLElement | null>(null);
+let editor: RichEditor | null = null;
 const color = ref<NoteColor>("yellow");
 const pinned = ref(false);
 const collapsed = ref(false);
@@ -19,10 +21,6 @@ const closing = ref(false);
 const pickerOpen = ref(false);
 const failing = ref(false);
 const message = ref<string | null>(null);
-/** 쓰는 중이면 textarea, 아니면 꾸민 모양을 보인다. 내용이 공백뿐이면 늘 쓰는 중이다. */
-const editing = ref(true);
-/** 꾸민 모양에 넘길 내용. textarea에서 읽어 오기만 한다. */
-const content = ref("");
 
 let saver: AutoSaver | null = null;
 const unlisteners: UnlistenFn[] = [];
@@ -31,20 +29,22 @@ function showError(text: string) {
   message.value = text;
 }
 
+// 불러오기 전과 닫는 중에는 입력을 막는다. 바로 막도록 sync로 둔다.
+watch([ready, closing], () => editor?.setLocked(!ready.value || closing.value), { flush: "sync" });
+
 onMounted(async () => {
+  if (host.value) {
+    editor = createRichEditor(host.value, { onChange, onBlur });
+    editor.setLocked(true);
+  }
   try {
     const view = await api.getNote();
     color.value = view.note.color;
     pinned.value = view.window.alwaysOnTop;
     collapsed.value = view.window.isCollapsed;
     title.value = titleOf(view.note.content);
-    content.value = view.note.content;
-    editing.value = view.note.content.trim() === "";
-    if (textarea.value) {
-      textarea.value.value = view.note.content;
-      // 포커스를 주면 커서가 있는 곳으로 스크롤된다. 처음부터 보이게 커서를 맨 앞에 둔다.
-      textarea.value.setSelectionRange(0, 0);
-    }
+    // 커서는 맨 앞에 둔다. 포커스를 주어도 처음부터 보인다.
+    editor?.setDoc(view.note.content);
     saver = new AutoSaver(
       view.note.content,
       (content) => api.saveContent(content),
@@ -91,55 +91,20 @@ onMounted(async () => {
   } catch (e) {
     showError(`창을 띄우지 못했습니다. ${e}`);
   }
-  if (!collapsed.value && editing.value) textarea.value?.focus();
+  if (!collapsed.value) editor?.focus();
 });
 
 onBeforeUnmount(() => {
   saver?.dispose();
+  editor?.destroy();
   unlisteners.forEach((off) => off());
   window.removeEventListener("blur", onBlur);
   window.removeEventListener("keydown", onKeyDown, true);
 });
 
-function onInput() {
-  const value = textarea.value?.value ?? "";
+function onChange(value: string) {
   saver?.update(value);
-  content.value = value;
   title.value = titleOf(value);
-}
-
-/** 메모 바깥을 누르면 저장하고 꾸민 모양으로 바꾼다. textarea는 없애지 않고 감추기만 한다. */
-function onEditorBlur() {
-  if (!saver || !textarea.value) return;
-  const value = textarea.value.value;
-  saver.update(value);
-  saver.flush().catch(() => {});
-  content.value = value;
-  title.value = titleOf(value);
-  if (value.trim() !== "") editing.value = false;
-}
-
-/** 꾸민 모양에서 누른 줄 끝에 커서를 두고 쓰기로 돌아온다. */
-async function startEditing(line: number | null) {
-  if (!ready.value || closing.value || !textarea.value) return;
-  editing.value = true;
-  await nextTick();
-  const el = textarea.value;
-  const at = line === null ? el.value.length : lineEndOffset(el.value, line);
-  el.focus();
-  el.setSelectionRange(at, at);
-}
-
-/** 꾸민 모양에서 체크 상자를 바꾼다. 쓰는 중이 아니므로 입력 중인 글자를 덮어쓰지 않는다. */
-function toggleLine(line: number, raw: string) {
-  if (!saver || !ready.value || closing.value || editing.value || !textarea.value) return;
-  const next = toggleTask(textarea.value.value, line, raw);
-  if (next === null) return;
-  textarea.value.value = next;
-  content.value = next;
-  title.value = titleOf(next);
-  saver.update(next);
-  saver.flush().catch(() => {});
 }
 
 function onBlur() {
@@ -195,7 +160,11 @@ async function toggleCollapsed() {
   try {
     await api.setCollapsed(next);
     collapsed.value = next;
-    if (!next && editing.value) textarea.value?.focus();
+    // 펼친 본문이 보인 뒤에 포커스를 준다. 감춰진 채로는 포커스가 들어가지 않는다.
+    if (!next) {
+      await nextTick();
+      editor?.focus();
+    }
   } catch (e) {
     showError(`접기를 바꾸지 못했습니다. ${e}`);
   }
@@ -284,24 +253,7 @@ async function createNote() {
       </div>
     </header>
     <main v-show="!collapsed" class="body">
-      <textarea
-        v-show="editing"
-        ref="textarea"
-        class="editor"
-        spellcheck="false"
-        :readonly="!ready || closing"
-        aria-label="메모 내용"
-        @input="onInput"
-        @blur="onEditorBlur"
-      />
-      <MemoView
-        v-if="!editing"
-        class="editor"
-        :content="content"
-        :disabled="!ready || closing"
-        @toggle="toggleLine"
-        @edit="startEditing"
-      />
+      <div ref="host" class="editor" />
       <div v-if="failing || message" class="status" role="alert">
         <span>{{ failing ? "저장하지 못했습니다. 다시 시도하는 중입니다." : message }}</span>
         <button v-if="!failing" class="status-close" aria-label="닫기" @click="message = null">닫기</button>

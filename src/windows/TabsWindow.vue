@@ -2,12 +2,13 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 import { api, type TabsMenuAction, type TabSummary, type UnlistenFn } from "../api";
 import { AutoSaver } from "../autosave";
-import { lineEndOffset, titleOf, toggleTask } from "../markdown";
-import MemoView from "../components/MemoView.vue";
+import { titleOf } from "../markdown";
+import { createRichEditor, type RichEditor } from "../richEditor";
 
 // 탭 창. 모든 메모를 탭으로 보고, 고른 탭의 내용을 아래에서 고친다.
-// textarea는 하나만 두고 탭을 바꿀 때 값을 바꿔 넣는다. 바꾸기 전에 지금 탭을 반드시 저장한다.
-// 저장 결과로 textarea 값을 바꾸지 않는다. 한글 조합이 깨지기 때문이다.
+// 편집기는 쓰는 동안 꾸밈이 바로 보이는 CodeMirror다(richEditor.ts).
+// 편집기는 하나만 두고 탭을 바꿀 때 내용을 바꿔 넣는다. 바꾸기 전에 지금 탭을 반드시 저장한다.
+// 저장 결과로 편집기 내용을 바꾸지 않는다. 한글 조합이 깨지기 때문이다.
 
 const LABEL = "tabs";
 
@@ -18,12 +19,9 @@ const loaded = ref(false);
 const switching = ref(false);
 const failing = ref(false);
 const message = ref<string | null>(null);
-const textarea = ref<HTMLTextAreaElement | null>(null);
+const host = ref<HTMLElement | null>(null);
 const strip = ref<HTMLElement | null>(null);
-/** 쓰는 중이면 textarea, 아니면 꾸민 모양을 보인다. 내용이 공백뿐이면 늘 쓰는 중이다. */
-const editing = ref(true);
-/** 꾸민 모양에 넘길 지금 탭의 내용. textarea에서 읽어 오기만 한다. */
-const content = ref("");
+let editor: RichEditor | null = null;
 
 const selected = computed(() => tabs.value.find((t) => t.id === selectedId.value) ?? null);
 
@@ -54,7 +52,7 @@ function applyLock() {
   const locked = inputLocks > 0;
   switching.value = locked;
   // Vue가 다시 그리기를 기다리지 않고 바로 막는다.
-  if (textarea.value) textarea.value.readOnly = locked;
+  editor?.setLocked(locked);
 }
 function lockInput() {
   inputLocks += 1;
@@ -95,7 +93,7 @@ async function reloadTabs() {
 /** 이 탭을 연다. 지금 탭을 저장하지 못하면 바꾸지 않는다. 큐 안에서만 부른다. */
 async function openTab(id: string) {
   if (id === selectedId.value && saver) {
-    if (editing.value) textarea.value?.focus();
+    editor?.focus();
     return;
   }
   // 입력을 먼저 막고 저장한다. 저장한 뒤에 친 글자가 저장되지 않은 채 사라지지 않게 한다.
@@ -121,13 +119,7 @@ async function openTab(id: string) {
       tab.title = titleOf(note.content);
       tab.color = note.color;
     }
-    if (textarea.value) {
-      textarea.value.value = note.content;
-      textarea.value.setSelectionRange(0, 0);
-      textarea.value.scrollTop = 0;
-    }
-    content.value = note.content;
-    editing.value = note.content.trim() === "";
+    editor?.setDoc(note.content);
     api.tabsSelect(id).catch(() => {});
   } catch (e) {
     showError(`메모를 불러오지 못했습니다. ${e}`);
@@ -136,7 +128,7 @@ async function openTab(id: string) {
   }
   await nextTick();
   strip.value?.querySelector<HTMLElement>(`[data-tab-id="${id}"]`)?.scrollIntoView({ inline: "nearest" });
-  if (editing.value) textarea.value?.focus();
+  editor?.focus();
 }
 
 /** 고른 탭이 없어졌으면 다른 탭을 연다. */
@@ -145,14 +137,13 @@ async function openFallback(view: { selected: string | null }, nearIndex = 0) {
   saver?.dispose();
   saver = null;
   selectedId.value = null;
-  if (textarea.value) textarea.value.value = "";
-  content.value = "";
-  editing.value = true;
+  editor?.setDoc("");
   const next = tabs.value[Math.min(nearIndex, tabs.value.length - 1)]?.id ?? view.selected;
   if (next) await openTab(next);
 }
 
 onMounted(async () => {
+  if (host.value) editor = createRichEditor(host.value, { onChange, onBlur: onEditorBlur });
   try {
     const view = await reloadTabs();
     if (view.selected) await enqueue(() => openTab(view.selected!));
@@ -206,64 +197,25 @@ onMounted(async () => {
   } catch (e) {
     showError(`창을 띄우지 못했습니다. ${e}`);
   }
-  if (editing.value) textarea.value?.focus();
+  editor?.focus();
 });
 
 onBeforeUnmount(() => {
   saver?.dispose();
+  editor?.destroy();
   unlisteners.forEach((off) => off());
   window.clearTimeout(reloadTimer);
   window.removeEventListener("blur", onBlur);
 });
 
-function onInput() {
+function onChange(value: string) {
   if (!saver || switching.value) return;
-  const value = textarea.value?.value ?? "";
   saver.update(value);
-  content.value = value;
   if (selected.value) selected.value.title = titleOf(value);
 }
 
-/** 내용 바깥을 누르면 저장하고 꾸민 모양으로 바꾼다. textarea는 없애지 않고 감추기만 한다. */
 function onEditorBlur() {
-  if (!textarea.value) return;
-  const value = textarea.value.value;
-  // 탭을 바꾸는 중에는 textarea와 저장기가 같은 메모를 가리킨다는 보장이 없다. 저장은 전환이 맡는다.
-  if (saver && !switching.value) {
-    saver.update(value);
-    saver.flush().catch(() => {});
-  }
-  content.value = value;
-  if (value.trim() !== "") editing.value = false;
-}
-
-/** 꾸민 모양에서 누른 줄 끝에 커서를 두고 쓰기로 돌아온다. */
-async function startEditing(line: number | null) {
-  if (!saver || switching.value || !textarea.value) return;
-  editing.value = true;
-  await nextTick();
-  const el = textarea.value;
-  const at = line === null ? el.value.length : lineEndOffset(el.value, line);
-  el.focus();
-  el.setSelectionRange(at, at);
-}
-
-/**
- * 꾸민 모양에서 체크 상자를 바꾼다. 탭 바꾸기와 같은 큐에서 하고, 그사이 다른 탭으로 갔으면 하지 않는다.
- * 바로 저장해서, 곧이어 탭을 바꿔도 이 메모에 남는다.
- */
-function toggleLine(line: number, raw: string) {
-  const id = selectedId.value;
-  void withLock(async () => {
-    if (!saver || id === null || selectedId.value !== id || editing.value || !textarea.value) return;
-    const next = toggleTask(textarea.value.value, line, raw);
-    if (next === null) return;
-    textarea.value.value = next;
-    content.value = next;
-    if (selected.value) selected.value.title = titleOf(next);
-    saver.update(next);
-    if (!(await flushCurrent())) showError("체크한 것을 저장하지 못했습니다. 다시 시도하는 중입니다.");
-  });
+  saver?.flush().catch(() => {});
 }
 
 function onBlur() {
@@ -390,23 +342,7 @@ function closeWindow() {
     </div>
 
     <div class="page" role="tabpanel">
-      <textarea
-        v-show="selected && editing"
-        ref="textarea"
-        class="page-editor"
-        spellcheck="false"
-        :aria-label="selected?.title ?? '메모'"
-        @input="onInput"
-        @blur="onEditorBlur"
-      />
-      <MemoView
-        v-if="selected && !editing"
-        class="page-editor"
-        :content="content"
-        :disabled="switching"
-        @toggle="toggleLine"
-        @edit="startEditing"
-      />
+      <div v-show="selected" ref="host" class="page-editor" />
       <div v-if="loaded && !selected" class="empty">
         <p>메모가 없습니다.</p>
         <button class="empty-action" @click="createTab">새 메모</button>
@@ -498,23 +434,12 @@ function closeWindow() {
   background: var(--bg, var(--paper));
 }
 
+/* 편집기(CodeMirror)가 이 안을 채운다. 여백과 글꼴은 richEditor.ts의 theme에 있다. */
 .page-editor {
   flex: 1;
   width: 100%;
   min-height: 0;
-  margin: 0;
-  padding: 12px 16px;
-  border: 0;
-  outline: none;
-  resize: none;
-  background: transparent;
-  color: var(--ink);
-  font: inherit;
-  line-height: 1.6;
-}
-
-.page-editor::selection {
-  background: var(--shade-select);
+  overflow: hidden;
 }
 
 .empty {

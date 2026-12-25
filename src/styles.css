@@ -194,23 +194,14 @@ button {
   flex-direction: column;
 }
 
+/* 편집기(CodeMirror)가 이 안을 채운다. 여백과 줄 간격은 richEditor.ts의 theme이 이 변수로 읽는다. */
 .editor {
+  --editor-pad: 8px 10px;
+  --editor-leading: 1.55;
   flex: 1;
   width: 100%;
   min-height: 0;
-  margin: 0;
-  padding: 8px 10px;
-  border: 0;
-  outline: none;
-  resize: none;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  line-height: 1.55;
-}
-
-.editor::selection {
-  background: var(--shade-select);
+  overflow: hidden;
 }
 
 .status {
