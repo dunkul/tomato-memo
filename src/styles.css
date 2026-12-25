@@ -1,0 +1,192 @@
+/* 글꼴은 시스템 글꼴을 쓴다. 웹폰트를 내려받지 않는다. */
+:root {
+  font-family: "Malgun Gothic", "Apple SD Gothic Neo", sans-serif;
+  font-size: 14px;
+  color: #2a2722;
+  -webkit-font-smoothing: antialiased;
+  /* 머리줄 높이. src-tauri/src/geometry.rs의 HEADER_HEIGHT와 같아야 한다. */
+  --header-height: 32px;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
+/* 메모 색. 불투명한 단색 배경을 쓴다. */
+.color-yellow { --bg: #fff3b0; --header: #fbe57d; --accent: #8a6d00; }
+.color-green  { --bg: #dcf3cc; --header: #bfe6a6; --accent: #3f6b22; }
+.color-pink   { --bg: #ffdde5; --header: #fdc2d0; --accent: #9b2f4c; }
+.color-purple { --bg: #e8e0fa; --header: #d4c6f5; --accent: #5a3e9e; }
+.color-blue   { --bg: #d7ebfa; --header: #b8daf5; --accent: #22578a; }
+.color-gray   { --bg: #ececec; --header: #d9d9d9; --accent: #4a4a4a; }
+
+.note {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  background: var(--bg);
+}
+
+.header {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: var(--header-height);
+  padding: 0 4px;
+  background: var(--header);
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default;
+}
+
+.title {
+  flex: 1;
+  min-width: 0;
+  padding: 0 4px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-weight: 600;
+  pointer-events: none;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+}
+
+.icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  opacity: 0.6;
+}
+
+.icon:hover,
+.icon:focus-visible {
+  opacity: 1;
+  background: rgb(0 0 0 / 0.08);
+  outline: none;
+}
+
+.icon.active {
+  opacity: 1;
+  color: var(--accent);
+  background: rgb(0 0 0 / 0.1);
+}
+
+.icon:disabled {
+  opacity: 0.3;
+}
+
+.icon svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.icon .swatch-icon {
+  fill: var(--bg);
+}
+
+.picker {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.swatch {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid rgb(0 0 0 / 0.25);
+  border-radius: 50%;
+  background: var(--bg);
+}
+
+.swatch.selected {
+  box-shadow: 0 0 0 2px var(--header), 0 0 0 3.5px var(--accent);
+}
+
+.swatch:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.picker-close {
+  margin-left: auto;
+}
+
+.body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.editor {
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  margin: 0;
+  padding: 8px 10px;
+  border: 0;
+  outline: none;
+  resize: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  line-height: 1.55;
+}
+
+.editor::selection {
+  background: rgb(0 0 0 / 0.15);
+}
+
+.status {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  font-size: 12px;
+  background: #fff;
+  color: #9b1c1c;
+  border-top: 1px solid rgb(0 0 0 / 0.12);
+}
+
+.status span {
+  flex: 1;
+}
+
+.status-close {
+  flex: none;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+  text-decoration: underline;
+  font-size: 12px;
+}

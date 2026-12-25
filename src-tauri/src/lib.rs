@@ -1,0 +1,69 @@
+mod backup;
+mod commands;
+mod db;
+mod error;
+mod geometry;
+mod state;
+mod tray;
+mod windows;
+
+use state::AppState;
+use tauri::{Manager, RunEvent};
+
+const DB_FILE: &str = "tomato-memo.db";
+const BACKUP_DIR: &str = "backups";
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let app = tauri::Builder::default()
+        // 중복 실행 방지는 다른 플러그인보다 먼저 등록한다.
+        // 다시 실행했을 때 목록 창을 여는 것은 3단계에서 넣는다.
+        .plugin(tauri_plugin_single_instance::init(|_app, _args, _cwd| {}))
+        .setup(|app| {
+            let identifier = &app.config().identifier;
+            // 개발 빌드가 실제 메모를 건드리지 않게 한다.
+            if cfg!(debug_assertions) && !identifier.ends_with(".dev") {
+                return Err(format!(
+                    "개발 빌드는 개발용 식별자로 실행해야 합니다 (현재: {identifier}). `npm run app:dev`로 실행하세요."
+                )
+                .into());
+            }
+            let data_dir = app.path().app_data_dir()?;
+            let conn = db::open(&data_dir.join(DB_FILE), &data_dir.join(BACKUP_DIR), windows::now_ms())?;
+            app.manage(AppState::new(conn));
+            tray::create(app.handle())?;
+
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = windows::restore(&handle).await {
+                    eprintln!("메모를 되살릴 수 없습니다: {e}");
+                }
+            });
+            Ok(())
+        })
+        .on_window_event(windows::on_window_event)
+        .invoke_handler(tauri::generate_handler![
+            commands::get_note,
+            commands::note_ready,
+            commands::save_content,
+            commands::set_color,
+            commands::set_always_on_top,
+            commands::set_collapsed,
+            commands::hide_note,
+            commands::create_note_near,
+            commands::flush_done,
+        ])
+        .build(tauri::generate_context!())
+        .expect("토마토메모를 시작할 수 없습니다");
+
+    app.run(|app, event| match event {
+        // 마지막 창이 닫혀도 트레이에 남는다. 트레이의 "종료"만 code를 넣어 끝낸다.
+        RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
+        RunEvent::Exit => {
+            if let Some(state) = app.try_state::<AppState>() {
+                state.flush_bounds();
+            }
+        }
+        _ => {}
+    });
+}

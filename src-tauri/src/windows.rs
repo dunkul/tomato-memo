@@ -1,0 +1,391 @@
+//! 메모 창 만들기, 위치 보정, 창 이벤트.
+//! 창을 만드는 함수는 async로 두고 비동기 작업 안에서만 부른다.
+//! Windows에서 동기 명령이나 이벤트 핸들러 안에서 창을 만들면 멈출 수 있다.
+
+use crate::db::{self, WindowState};
+use crate::error::{Error, Result};
+use crate::geometry::{self, MonitorArea, Rect};
+use crate::state::AppState;
+use serde::Serialize;
+use std::time::{Duration, Instant};
+use tauri::{
+    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder, Window, WindowEvent,
+};
+
+pub const NOTE_LABEL_PREFIX: &str = "note-";
+const SETTING_INITIALIZED: &str = "initialized";
+
+pub const EVENT_HIDE_REQUEST: &str = "note:hide-request";
+pub const EVENT_FLUSH_REQUEST: &str = "note:flush-request";
+
+/// 숨기라는 요청. `label`이 없으면 모든 메모 창이 대상이다.
+#[derive(Debug, Clone, Serialize)]
+pub struct HideRequest {
+    pub label: Option<String>,
+}
+
+pub fn note_label(id: &str) -> String {
+    format!("{NOTE_LABEL_PREFIX}{id}")
+}
+
+pub fn note_id_from_label(label: &str) -> Option<&str> {
+    label.strip_prefix(NOTE_LABEL_PREFIX).filter(|id| !id.is_empty())
+}
+
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn to_area(m: &tauri::Monitor) -> MonitorArea {
+    let work = m.work_area();
+    MonitorArea {
+        work: Rect {
+            x: work.position.x,
+            y: work.position.y,
+            width: work.size.width as i32,
+            height: work.size.height as i32,
+        },
+        scale: m.scale_factor(),
+    }
+}
+
+/// 연결된 모니터들과 주 모니터. 모니터 정보를 못 얻으면 흔한 화면 크기로 가정한다.
+fn monitor_areas(app: &AppHandle) -> (Vec<MonitorArea>, MonitorArea) {
+    let monitors: Vec<MonitorArea> = app
+        .available_monitors()
+        .map(|list| list.iter().map(to_area).collect())
+        .unwrap_or_default();
+    let primary = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| to_area(&m))
+        .or_else(|| monitors.first().copied())
+        .unwrap_or(MonitorArea {
+            work: Rect { x: 0, y: 0, width: 1280, height: 720 },
+            scale: 1.0,
+        });
+    let monitors = if monitors.is_empty() { vec![primary] } else { monitors };
+    (monitors, primary)
+}
+
+/// 메모 창을 띄운다. 이미 열려 있으면 보이게 하고 앞으로 가져온다.
+/// 창은 숨긴 채 만들고, 화면이 그려진 뒤 `note_ready`에서 보인다.
+pub async fn open_note_window(app: &AppHandle, id: &str, win: &WindowState, focus: bool) -> Result<()> {
+    let label = note_label(id);
+    let state = app.state::<AppState>();
+    if let Some(existing) = app.get_webview_window(&label) {
+        existing.unminimize()?;
+        existing.show()?;
+        if focus {
+            existing.set_focus()?;
+        }
+        return Ok(());
+    }
+
+    let collapsed = win.is_collapsed;
+    let shown_height = if collapsed { geometry::HEADER_HEIGHT } else { win.height };
+    let (monitors, primary) = monitor_areas(app);
+    let (x, y) = geometry::ensure_visible(win.x, win.y, win.width, shown_height, &monitors, &primary);
+
+    state.set_collapsed_flag(&label, collapsed);
+    if focus {
+        state.request_focus_on_ready(&label);
+    }
+
+    let window = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
+        .title("토마토메모")
+        .decorations(false)
+        .shadow(true)
+        .skip_taskbar(true)
+        .maximizable(false)
+        .minimizable(false)
+        .resizable(!collapsed)
+        .min_inner_size(
+            geometry::MIN_WIDTH,
+            if collapsed { geometry::HEADER_HEIGHT } else { geometry::MIN_HEIGHT },
+        )
+        .inner_size(win.width, shown_height)
+        .always_on_top(win.always_on_top)
+        .visible(false)
+        .focused(focus)
+        .build()?;
+
+    // 위치는 물리 픽셀로 정한다. 그다음 크기를 논리 픽셀로 다시 정해서
+    // 배율이 다른 모니터로 옮겨진 경우에도 크기가 그대로 되게 한다.
+    window.set_position(PhysicalPosition::new(x, y))?;
+    window.set_size(LogicalSize::new(win.width, shown_height))?;
+
+    // 화면이 준비 알림을 보내지 못해도 메모가 숨은 채로 남지 않게 한다.
+    let fallback = window.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(READY_FALLBACK);
+        if fallback.is_visible().ok() == Some(false) {
+            eprintln!("준비 알림이 없어 창을 보입니다 ({})", fallback.label());
+            let state = fallback.state::<AppState>();
+            let _ = show_when_ready(&fallback, &state);
+        }
+    });
+    Ok(())
+}
+
+const READY_FALLBACK: Duration = Duration::from_secs(3);
+
+/// 화면이 준비된 창을 보인다.
+pub fn show_when_ready(window: &WebviewWindow, state: &AppState) -> Result<()> {
+    window.show()?;
+    if state.take_focus_on_ready(window.label()) {
+        window.set_focus()?;
+    }
+    Ok(())
+}
+
+/// 새 메모를 만들고 띄운다. `near`가 있으면 그 창에서 조금 비켜난 곳에 둔다.
+pub async fn create_note(app: &AppHandle, near: Option<&WebviewWindow>) -> Result<()> {
+    let (monitors, primary) = monitor_areas(app);
+    let occupied: Vec<(i32, i32)> = app
+        .webview_windows()
+        .values()
+        .filter(|w| note_id_from_label(w.label()).is_some())
+        .filter_map(|w| w.outer_position().ok().map(|p| (p.x, p.y)))
+        .collect();
+
+    let (base_x, base_y, scale) = match near.and_then(|w| {
+        let p = w.outer_position().ok()?;
+        Some((p.x, p.y, w.scale_factor().ok()?))
+    }) {
+        Some(found) => found,
+        None => {
+            let (x, y) = geometry::centered(geometry::DEFAULT_WIDTH, geometry::DEFAULT_HEIGHT, &primary);
+            (x, y, primary.scale)
+        }
+    };
+
+    // 이미 같은 자리에 창이 있으면 한 칸씩 더 비켜난다.
+    let first_step = if near.is_some() { 1 } else { 0 };
+    let mut position = (base_x, base_y);
+    for step in first_step..first_step + 20 {
+        let (x, y) = geometry::offset_from(base_x, base_y, scale, step);
+        position = geometry::ensure_visible(
+            x,
+            y,
+            geometry::DEFAULT_WIDTH,
+            geometry::DEFAULT_HEIGHT,
+            &monitors,
+            &primary,
+        );
+        let taken = occupied
+            .iter()
+            .any(|&(ox, oy)| (ox - position.0).abs() <= 2 && (oy - position.1).abs() <= 2);
+        if !taken {
+            break;
+        }
+    }
+
+    let win = WindowState {
+        x: position.0,
+        y: position.1,
+        width: geometry::DEFAULT_WIDTH,
+        height: geometry::DEFAULT_HEIGHT,
+        is_visible: true,
+        is_collapsed: false,
+        always_on_top: false,
+    };
+    let id = uuid::Uuid::now_v7().to_string();
+    {
+        let state = app.state::<AppState>();
+        let mut conn = state.db();
+        db::create_note(&mut conn, &id, now_ms(), &win)?;
+    }
+    open_note_window(app, &id, &win, true).await
+}
+
+/// 앱을 시작할 때 메모 창을 되살린다. 처음 실행이면 빈 메모 하나를 가운데에 띄운다.
+pub async fn restore(app: &AppHandle) -> Result<()> {
+    let (first_run, visible) = {
+        let state = app.state::<AppState>();
+        let conn = state.db();
+        (db::get_setting(&conn, SETTING_INITIALIZED)?.is_none(), db::list_visible(&conn)?)
+    };
+    if first_run {
+        create_note(app, None).await?;
+        let state = app.state::<AppState>();
+        db::set_setting(&state.db(), SETTING_INITIALIZED, "1")?;
+        return Ok(());
+    }
+    for (id, win) in visible {
+        if let Err(e) = open_note_window(app, &id, &win, false).await {
+            eprintln!("메모 창을 열 수 없습니다 ({id}): {e}");
+        }
+    }
+    Ok(())
+}
+
+/// 숨긴 메모를 모두 띄우고, 최소화된 메모 창도 되돌린다.
+pub async fn show_all(app: &AppHandle) -> Result<()> {
+    for window in app.webview_windows().values() {
+        if note_id_from_label(window.label()).is_some() {
+            let _ = window.unminimize();
+            let _ = window.show();
+        }
+    }
+    let newly_visible = {
+        let state = app.state::<AppState>();
+        let mut conn = state.db();
+        db::show_all(&mut conn)?
+    };
+    for (id, win) in newly_visible {
+        if let Err(e) = open_note_window(app, &id, &win, false).await {
+            eprintln!("메모 창을 열 수 없습니다 ({id}): {e}");
+        }
+    }
+    Ok(())
+}
+
+/// 모든 메모 창에 숨기기를 요청한다. 각 창이 저장을 마친 뒤 스스로 숨는다.
+pub fn hide_all(app: &AppHandle) {
+    let _ = app.emit(EVENT_HIDE_REQUEST, HideRequest { label: None });
+}
+
+/// 접기와 펼치기. 접은 상태의 높이는 저장하지 않는다.
+pub fn set_collapsed(window: &WebviewWindow, state: &AppState, collapsed: bool) -> Result<()> {
+    let id = note_id_from_label(window.label()).ok_or(Error::NotANoteWindow)?;
+    let scale = window.scale_factor()?;
+    let width = window.inner_size()?.width as f64 / scale;
+    if collapsed {
+        db::set_collapsed(&state.db(), id, true)?;
+        state.set_collapsed_flag(window.label(), true);
+        window.set_resizable(false)?;
+        window.set_min_size(Some(LogicalSize::new(geometry::MIN_WIDTH, geometry::HEADER_HEIGHT)))?;
+        window.set_size(LogicalSize::new(width, geometry::HEADER_HEIGHT))?;
+    } else {
+        // 아직 쓰지 않은 펼친 높이가 있으면 먼저 저장한 뒤 읽는다.
+        state.flush_bounds();
+        let height = {
+            let conn = state.db();
+            db::set_collapsed(&conn, id, false)?;
+            db::get_window(&conn, id)?.ok_or(Error::NoteNotFound)?.height
+        };
+        state.set_collapsed_flag(window.label(), false);
+        window.set_min_size(Some(LogicalSize::new(geometry::MIN_WIDTH, geometry::MIN_HEIGHT)))?;
+        window.set_size(LogicalSize::new(width, height.max(geometry::MIN_HEIGHT)))?;
+        window.set_resizable(true)?;
+        // 펼친 결과 화면 아래로 나가면 안으로 올린다.
+        let app = window.app_handle();
+        let (monitors, primary) = monitor_areas(app);
+        let pos = window.outer_position()?;
+        let (x, y) = geometry::ensure_visible(pos.x, pos.y, width, height, &monitors, &primary);
+        if (x, y) != (pos.x, pos.y) {
+            window.set_position(PhysicalPosition::new(x, y))?;
+        }
+    }
+    Ok(())
+}
+
+/// 모든 메모 창에 입력 중인 내용을 저장하라고 요청하고 응답을 기다린다.
+/// 저장에 실패했다고 답한 창의 라벨을 돌려준다. 시간 안에 답하지 않은 창은 실패로 보지 않는다.
+/// 창이 응답하려면 이벤트 루프가 돌아야 하므로 별도 스레드에서 부른다.
+pub fn flush_all_notes(app: &AppHandle, timeout: Duration) -> Vec<String> {
+    let state = app.state::<AppState>();
+    let mut waiting: Vec<String> = app
+        .webview_windows()
+        .keys()
+        .filter(|label| note_id_from_label(label).is_some())
+        .cloned()
+        .collect();
+    if waiting.is_empty() {
+        return vec![];
+    }
+    let (request_id, replies) = state.register_flush();
+    if app.emit(EVENT_FLUSH_REQUEST, request_id).is_err() {
+        state.finish_flush(request_id);
+        return vec![];
+    }
+    let deadline = Instant::now() + timeout;
+    let mut failed = vec![];
+    while !waiting.is_empty() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match replies.recv_timeout(left) {
+            Ok(reply) => {
+                waiting.retain(|l| l != &reply.label);
+                if !reply.ok {
+                    failed.push(reply.label);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    state.finish_flush(request_id);
+    failed
+}
+
+/// 트레이의 "종료". 모든 메모의 저장을 확인한 뒤 끝낸다.
+/// 저장에 실패한 메모가 있으면 끝내지 않는다. 그 메모 창에 오류가 표시된다.
+pub fn quit(app: &AppHandle) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let state = app.state::<AppState>();
+        {
+            let mut quitting = crate::state::lock(&state.quitting);
+            if *quitting {
+                return;
+            }
+            *quitting = true;
+        }
+        let failed = flush_all_notes(&app, Duration::from_secs(5));
+        if failed.is_empty() {
+            state.flush_bounds();
+            app.exit(0);
+        } else {
+            eprintln!("저장하지 못한 메모 창이 있어 종료하지 않습니다: {}개", failed.len());
+            *crate::state::lock(&state.quitting) = false;
+        }
+    });
+}
+
+/// 모든 창의 이벤트. 메모 창의 위치와 크기를 저장하고 닫기를 숨기기로 바꾼다.
+pub fn on_window_event(window: &Window, event: &WindowEvent) {
+    let label = window.label();
+    let Some(id) = note_id_from_label(label) else { return };
+    let state = window.state::<AppState>();
+    match event {
+        WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+            let (Ok(pos), Ok(size), Ok(scale)) =
+                (window.outer_position(), window.inner_size(), window.scale_factor())
+            else {
+                return;
+            };
+            let collapsed = state.is_collapsed(label);
+            if let Some(bounds) =
+                geometry::bounds_to_store(pos.x, pos.y, size.width, size.height, scale, collapsed)
+            {
+                state.queue_bounds(id, bounds);
+            }
+        }
+        WindowEvent::CloseRequested { api, .. } => {
+            // Alt+F4 등. 바로 닫지 않고 화면에 저장 후 숨기기를 맡긴다.
+            api.prevent_close();
+            let _ = window.emit(EVENT_HIDE_REQUEST, HideRequest { label: Some(label.to_string()) });
+        }
+        WindowEvent::Destroyed => state.forget_window(label),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn note_labels_round_trip() {
+        let label = note_label("0192-abc");
+        assert_eq!(label, "note-0192-abc");
+        assert_eq!(note_id_from_label(&label), Some("0192-abc"));
+        assert_eq!(note_id_from_label("note-"), None);
+        assert_eq!(note_id_from_label("list"), None);
+    }
+}

@@ -1,0 +1,285 @@
+//! 창 위치와 크기 계산. Tauri에 의존하지 않는 순수 함수만 두어 테스트한다.
+//! 위치는 물리 픽셀, 크기는 논리 픽셀을 기준으로 한다.
+
+/// 머리줄 높이(논리 픽셀). 화면의 CSS와 같아야 한다.
+pub const HEADER_HEIGHT: f64 = 32.0;
+pub const DEFAULT_WIDTH: f64 = 260.0;
+pub const DEFAULT_HEIGHT: f64 = 240.0;
+pub const MIN_WIDTH: f64 = 160.0;
+pub const MIN_HEIGHT: f64 = 120.0;
+/// `+`로 새 메모를 띄울 때 비켜나는 거리(논리 픽셀).
+pub const NEW_NOTE_OFFSET: f64 = 30.0;
+/// 머리줄이 이만큼(논리 픽셀) 보여야 끌어서 옮길 수 있다고 본다.
+const MIN_VISIBLE_HEADER_WIDTH: f64 = 60.0;
+
+/// Windows가 최소화한 창에 주는 위치. 이 값은 저장하지 않는다.
+const MINIMIZED_COORD: i32 = -32000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl Rect {
+    fn right(&self) -> i32 {
+        self.x + self.width
+    }
+    fn bottom(&self) -> i32 {
+        self.y + self.height
+    }
+    fn intersection(&self, other: &Rect) -> Option<Rect> {
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        let right = self.right().min(other.right());
+        let bottom = self.bottom().min(other.bottom());
+        (right > x && bottom > y).then(|| Rect { x, y, width: right - x, height: bottom - y })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MonitorArea {
+    /// 작업 표시줄을 뺀 영역(물리 픽셀).
+    pub work: Rect,
+    pub scale: f64,
+}
+
+fn to_physical(logical: f64, scale: f64) -> i32 {
+    (logical * scale).round() as i32
+}
+
+/// 머리줄이 어느 모니터에서든 충분히 보이는가.
+pub fn header_visible(x: i32, y: i32, width: f64, monitors: &[MonitorArea]) -> bool {
+    monitors.iter().any(|m| {
+        let header = Rect {
+            x,
+            y,
+            width: to_physical(width, m.scale),
+            height: to_physical(HEADER_HEIGHT, m.scale),
+        };
+        match header.intersection(&m.work) {
+            Some(visible) => {
+                let need_width = to_physical(MIN_VISIBLE_HEADER_WIDTH, m.scale).min(header.width);
+                visible.width >= need_width && visible.height * 2 >= header.height
+            }
+            None => false,
+        }
+    })
+}
+
+/// 창을 영역 안으로 옮긴 위치. 창이 영역보다 크면 왼쪽 위에 맞춘다.
+pub fn fit_into(width: i32, height: i32, x: i32, y: i32, area: &Rect) -> (i32, i32) {
+    let fx = x.min(area.right() - width).max(area.x);
+    let fy = y.min(area.bottom() - height).max(area.y);
+    (fx, fy)
+}
+
+/// 저장된 위치가 화면 밖이면 주 모니터 안으로 옮긴다.
+/// `height`는 실제로 보일 높이(접힌 창이면 머리줄 높이)다.
+pub fn ensure_visible(
+    x: i32,
+    y: i32,
+    width: f64,
+    height: f64,
+    monitors: &[MonitorArea],
+    primary: &MonitorArea,
+) -> (i32, i32) {
+    if header_visible(x, y, width, monitors) {
+        return (x, y);
+    }
+    fit_into(
+        to_physical(width, primary.scale),
+        to_physical(height, primary.scale),
+        x,
+        y,
+        &primary.work,
+    )
+}
+
+/// 영역 가운데에 놓을 위치.
+pub fn centered(width: f64, height: f64, monitor: &MonitorArea) -> (i32, i32) {
+    let w = to_physical(width, monitor.scale);
+    let h = to_physical(height, monitor.scale);
+    let x = monitor.work.x + (monitor.work.width - w) / 2;
+    let y = monitor.work.y + (monitor.work.height - h) / 2;
+    fit_into(w, h, x, y, &monitor.work)
+}
+
+/// 기준 창에서 조금 비켜난 위치.
+pub fn offset_from(x: i32, y: i32, scale: f64, steps: i32) -> (i32, i32) {
+    let d = to_physical(NEW_NOTE_OFFSET, scale) * steps;
+    (x + d, y + d)
+}
+
+/// 창 이벤트로 받은 위치와 크기 중 저장할 값.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StoredBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: f64,
+    /// `None`이면 높이를 바꾸지 않는다.
+    pub height: Option<f64>,
+}
+
+/// 물리 크기를 논리 크기로 바꿔 저장할 값을 만든다.
+/// 최소화 상태, 0 크기는 저장하지 않는다.
+/// 접힌 창의 높이는 펼친 높이로 저장하지 않는다. 펼친 창은 최소 높이보다 작을 수 없으므로
+/// 그보다 작은 값도 접는 중에 온 값으로 보고 무시한다.
+pub fn bounds_to_store(
+    x: i32,
+    y: i32,
+    physical_width: u32,
+    physical_height: u32,
+    scale: f64,
+    collapsed: bool,
+) -> Option<StoredBounds> {
+    if x <= MINIMIZED_COORD || y <= MINIMIZED_COORD || physical_width == 0 || physical_height == 0 {
+        return None;
+    }
+    if !(scale.is_finite() && scale > 0.0) {
+        return None;
+    }
+    // 논리 크기를 정수로 반올림한다. 소수를 그대로 두면 배율이 다른 모니터를 오갈 때
+    // 반올림 오차가 쌓여 창이 조금씩 커지거나 작아진다. 정수면 배율 1 이상에서 왕복해도 같다.
+    let width = (physical_width as f64 / scale).round();
+    let height = (physical_height as f64 / scale).round();
+    let height = (!collapsed && height >= MIN_HEIGHT).then_some(height);
+    Some(StoredBounds { x, y, width, height })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn monitor(x: i32, y: i32, w: i32, h: i32, scale: f64) -> MonitorArea {
+        MonitorArea { work: Rect { x, y, width: w, height: h }, scale }
+    }
+
+    #[test]
+    fn window_on_screen_stays() {
+        let m = [monitor(0, 0, 1920, 1040, 1.0)];
+        assert_eq!(ensure_visible(100, 100, 260.0, 240.0, &m, &m[0]), (100, 100));
+    }
+
+    #[test]
+    fn window_on_removed_monitor_moves_into_primary() {
+        // 오른쪽 보조 모니터(1920~3840)에 있던 창. 보조 모니터를 뺐다.
+        let m = [monitor(0, 0, 1920, 1040, 1.0)];
+        let (x, y) = ensure_visible(2500, 300, 260.0, 240.0, &m, &m[0]);
+        assert_eq!((x, y), (1920 - 260, 300));
+        assert!(header_visible(x, y, 260.0, &m));
+    }
+
+    #[test]
+    fn window_on_left_monitor_with_negative_coords_moves_into_primary() {
+        let m = [monitor(0, 0, 1920, 1040, 1.5)];
+        let (x, y) = ensure_visible(-1500, -200, 260.0, 240.0, &m, &m[0]);
+        assert_eq!((x, y), (0, 0));
+    }
+
+    #[test]
+    fn window_on_existing_secondary_monitor_stays() {
+        let m = [monitor(0, 0, 1920, 1040, 1.0), monitor(1920, 0, 2560, 1400, 1.5)];
+        assert_eq!(ensure_visible(2500, 300, 260.0, 240.0, &m, &m[0]), (2500, 300));
+    }
+
+    #[test]
+    fn header_above_screen_top_is_not_visible() {
+        let m = [monitor(0, 0, 1920, 1040, 1.0)];
+        // 머리줄 32px 중 위쪽 20px가 화면 밖
+        assert!(!header_visible(100, -20, 260.0, &m));
+        assert!(header_visible(100, -10, 260.0, &m));
+        assert_eq!(ensure_visible(100, -20, 260.0, 240.0, &m, &m[0]), (100, 0));
+    }
+
+    #[test]
+    fn header_mostly_off_right_edge_is_not_visible() {
+        let m = [monitor(0, 0, 1920, 1040, 1.0)];
+        assert!(!header_visible(1900, 100, 260.0, &m), "20px만 보임");
+        assert!(header_visible(1850, 100, 260.0, &m), "70px 보임");
+    }
+
+    #[test]
+    fn window_below_taskbar_moves_up() {
+        // 작업 영역은 1040까지(아래 40px가 작업 표시줄)
+        let m = [monitor(0, 0, 1920, 1040, 1.0)];
+        assert_eq!(ensure_visible(100, 1030, 260.0, 240.0, &m, &m[0]), (100, 1040 - 240));
+    }
+
+    #[test]
+    fn window_larger_than_screen_aligns_top_left() {
+        let area = Rect { x: 0, y: 0, width: 800, height: 600 };
+        assert_eq!(fit_into(1000, 900, 50, 50, &area), (0, 0));
+    }
+
+    #[test]
+    fn collapsed_window_uses_header_height_when_fitting() {
+        let m = [monitor(0, 0, 1920, 1040, 1.0)];
+        assert_eq!(ensure_visible(100, 5000, 260.0, HEADER_HEIGHT, &m, &m[0]), (100, 1040 - 32));
+    }
+
+    #[test]
+    fn centered_on_scaled_monitor() {
+        let m = monitor(0, 0, 1920, 1040, 1.5);
+        // 260x240 논리 = 390x360 물리
+        assert_eq!(centered(260.0, 240.0, &m), ((1920 - 390) / 2, (1040 - 360) / 2));
+    }
+
+    #[test]
+    fn offset_scales_with_monitor() {
+        assert_eq!(offset_from(100, 100, 1.0, 1), (130, 130));
+        assert_eq!(offset_from(100, 100, 1.5, 2), (190, 190));
+    }
+
+    #[test]
+    fn bounds_convert_physical_size_to_logical() {
+        let b = bounds_to_store(10, 20, 390, 360, 1.5, false).unwrap();
+        assert_eq!(b, StoredBounds { x: 10, y: 20, width: 260.0, height: Some(240.0) });
+    }
+
+    #[test]
+    fn moving_between_scales_does_not_grow_or_shrink() {
+        // 100%와 150%, 125%, 175% 모니터를 여러 번 오가도 논리 크기가 그대로다.
+        let mut width = 261.0_f64;
+        let mut height = 243.0_f64;
+        for _ in 0..50 {
+            for scale in [1.0, 1.5, 1.25, 1.75] {
+                let pw = (width * scale).round() as u32;
+                let ph = (height * scale).round() as u32;
+                let b = bounds_to_store(0, 0, pw, ph, scale, false).unwrap();
+                width = b.width;
+                height = b.height.unwrap();
+            }
+        }
+        assert_eq!(width, 261.0);
+        assert_eq!(height, 243.0);
+    }
+
+    #[test]
+    fn odd_physical_sizes_round_to_whole_logical_pixels() {
+        let b = bounds_to_store(0, 0, 391, 361, 1.5, false).unwrap();
+        assert_eq!((b.width, b.height), (261.0, Some(241.0)));
+        let b = bounds_to_store(0, 0, 326, 301, 1.25, false).unwrap();
+        assert_eq!((b.width, b.height), (261.0, Some(241.0)));
+    }
+
+    #[test]
+    fn collapsed_height_is_never_stored() {
+        let b = bounds_to_store(0, 0, 260, 32, 1.0, true).unwrap();
+        assert_eq!(b.height, None);
+        assert_eq!(b.width, 260.0);
+        // 펼친 직후에 늦게 도착한 접힌 크기도 무시한다.
+        assert_eq!(bounds_to_store(0, 0, 260, 32, 1.0, false).unwrap().height, None);
+        // 펼친 크기는 저장한다.
+        assert_eq!(bounds_to_store(0, 0, 260, 120, 1.0, false).unwrap().height, Some(120.0));
+    }
+
+    #[test]
+    fn minimized_or_zero_size_is_ignored() {
+        assert_eq!(bounds_to_store(-32000, -32000, 160, 28, 1.0, false), None);
+        assert_eq!(bounds_to_store(10, 10, 0, 0, 1.0, false), None);
+        assert_eq!(bounds_to_store(10, 10, 100, 100, 0.0, false), None);
+    }
+}

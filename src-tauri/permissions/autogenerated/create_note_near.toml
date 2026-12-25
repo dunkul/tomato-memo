@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-create-note-near"
+description = "Enables the create_note_near command without any pre-configured scope."
+commands.allow = ["create_note_near"]
+
+[[permission]]
+identifier = "deny-create-note-near"
+description = "Denies the create_note_near command without any pre-configured scope."
+commands.deny = ["create_note_near"]

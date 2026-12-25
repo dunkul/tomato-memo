@@ -1,0 +1,251 @@
+<script setup lang="ts">
+import { onBeforeUnmount, onMounted, ref } from "vue";
+import { api, NOTE_COLORS, NOTE_COLOR_NAMES, type NoteColor, type UnlistenFn } from "../api";
+import { AutoSaver, titleOf } from "../autosave";
+
+const label = api.currentLabel();
+
+// textarea 값은 Vue가 관리하지 않는다. 처음 한 번만 넣고, 그 뒤로는 읽기만 한다.
+const textarea = ref<HTMLTextAreaElement | null>(null);
+const color = ref<NoteColor>("yellow");
+const pinned = ref(false);
+const collapsed = ref(false);
+const title = ref("새 메모");
+const ready = ref(false);
+const hiding = ref(false);
+const pickerOpen = ref(false);
+const failing = ref(false);
+const message = ref<string | null>(null);
+
+let saver: AutoSaver | null = null;
+const unlisteners: UnlistenFn[] = [];
+
+function showError(text: string) {
+  message.value = text;
+}
+
+onMounted(async () => {
+  try {
+    const view = await api.getNote();
+    color.value = view.note.color;
+    pinned.value = view.window.alwaysOnTop;
+    collapsed.value = view.window.isCollapsed;
+    title.value = titleOf(view.note.content);
+    if (textarea.value) textarea.value.value = view.note.content;
+    saver = new AutoSaver(
+      view.note.content,
+      (content) => api.saveContent(content),
+      (isFailing) => {
+        failing.value = isFailing;
+      },
+    );
+    ready.value = true;
+  } catch (e) {
+    showError(`메모를 불러오지 못했습니다. ${e}`);
+  }
+
+  window.addEventListener("blur", onBlur);
+  window.addEventListener("keydown", onKeyDown, true);
+  try {
+    unlisteners.push(
+      await api.onHideRequest((target) => {
+        if (target === null || target === label) void hide();
+      }),
+    );
+    unlisteners.push(
+      await api.onFlushRequest(async (requestId) => {
+        let ok = true;
+        try {
+          await saver?.flush();
+        } catch {
+          ok = false;
+        }
+        await api.flushDone(requestId, ok).catch(() => {});
+      }),
+    );
+  } catch (e) {
+    showError(`앱 이벤트를 받을 수 없습니다. ${e}`);
+  }
+
+  // 위에서 무엇이 실패해도 창은 보여야 한다.
+  try {
+    await api.noteReady();
+  } catch (e) {
+    showError(`창을 띄우지 못했습니다. ${e}`);
+  }
+  if (!collapsed.value) textarea.value?.focus();
+});
+
+onBeforeUnmount(() => {
+  saver?.dispose();
+  unlisteners.forEach((off) => off());
+  window.removeEventListener("blur", onBlur);
+  window.removeEventListener("keydown", onKeyDown, true);
+});
+
+function onInput() {
+  const value = textarea.value?.value ?? "";
+  saver?.update(value);
+  title.value = titleOf(value);
+}
+
+function onBlur() {
+  saver?.flush().catch(() => {});
+}
+
+function onKeyDown(e: KeyboardEvent) {
+  if (e.key === "Escape" && pickerOpen.value) {
+    pickerOpen.value = false;
+    e.preventDefault();
+    return;
+  }
+  // 새로고침과 인쇄는 메모 창에서 쓸 일이 없고, 새로고침은 입력 중인 내용을 날릴 수 있다.
+  const ctrl = e.ctrlKey || e.metaKey;
+  if (e.key === "F5" || (ctrl && (e.key === "r" || e.key === "R" || e.key === "p" || e.key === "P"))) {
+    e.preventDefault();
+  }
+}
+
+function onContextMenu(e: MouseEvent) {
+  // 본문에서는 잘라내기·복사·붙여넣기 메뉴를 쓴다. 다른 곳의 웹 메뉴는 막는다.
+  if (!(e.target instanceof HTMLTextAreaElement)) e.preventDefault();
+}
+
+function onHeaderMouseDown(e: MouseEvent) {
+  if (e.button !== 0) return;
+  if ((e.target as HTMLElement).closest("button")) return;
+  if (e.detail === 2) {
+    void toggleCollapsed();
+  } else if (e.detail === 1) {
+    void api.startDragging();
+  }
+}
+
+async function hide() {
+  if (hiding.value) return;
+  hiding.value = true;
+  try {
+    await saver?.flush();
+  } catch {
+    hiding.value = false;
+    showError("저장하지 못해서 숨기지 않았습니다. 다시 시도하는 중입니다.");
+    return;
+  }
+  try {
+    await api.hideNote();
+  } catch (e) {
+    hiding.value = false;
+    showError(`숨기지 못했습니다. ${e}`);
+  }
+}
+
+async function toggleCollapsed() {
+  const next = !collapsed.value;
+  pickerOpen.value = false;
+  try {
+    await api.setCollapsed(next);
+    collapsed.value = next;
+    if (!next) textarea.value?.focus();
+  } catch (e) {
+    showError(`접기를 바꾸지 못했습니다. ${e}`);
+  }
+}
+
+async function togglePinned() {
+  const next = !pinned.value;
+  try {
+    await api.setAlwaysOnTop(next);
+    pinned.value = next;
+  } catch (e) {
+    showError(`항상 위를 바꾸지 못했습니다. ${e}`);
+  }
+}
+
+async function chooseColor(next: NoteColor) {
+  pickerOpen.value = false;
+  if (next === color.value) return;
+  try {
+    await api.setColor(next);
+    color.value = next;
+  } catch (e) {
+    showError(`색을 바꾸지 못했습니다. ${e}`);
+  }
+}
+
+async function createNote() {
+  try {
+    await api.createNoteNear();
+  } catch (e) {
+    showError(`새 메모를 만들지 못했습니다. ${e}`);
+  }
+}
+</script>
+
+<template>
+  <div class="note" :class="[`color-${color}`, { collapsed }]" @contextmenu="onContextMenu">
+    <header class="header" @mousedown="onHeaderMouseDown">
+      <template v-if="!pickerOpen">
+        <button class="icon" title="새 메모" aria-label="새 메모" @click="createNote">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10" /></svg>
+        </button>
+        <div class="title">{{ collapsed ? title : "" }}</div>
+        <button
+          class="icon"
+          :class="{ active: pinned }"
+          :title="pinned ? '항상 위 끄기' : '항상 위'"
+          :aria-label="pinned ? '항상 위 끄기' : '항상 위'"
+          :aria-pressed="pinned"
+          @click="togglePinned"
+        >
+          <svg viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M6 2.5h4M7 2.5v4L4.5 9h7L9 6.5v-4M8 9v4.5" />
+          </svg>
+        </button>
+        <button class="icon" title="색" aria-label="색" @click="pickerOpen = true">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="4.5" class="swatch-icon" /></svg>
+        </button>
+        <button
+          class="icon"
+          :title="collapsed ? '펼치기' : '접기'"
+          :aria-label="collapsed ? '펼치기' : '접기'"
+          @click="toggleCollapsed"
+        >
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8h9" /></svg>
+        </button>
+        <button class="icon" title="숨기기" aria-label="숨기기" :disabled="hiding" @click="hide">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" /></svg>
+        </button>
+      </template>
+      <div v-else class="picker" role="radiogroup" aria-label="색">
+        <button
+          v-for="c in NOTE_COLORS"
+          :key="c"
+          class="swatch"
+          :class="[`color-${c}`, { selected: c === color }]"
+          role="radio"
+          :aria-checked="c === color"
+          :title="NOTE_COLOR_NAMES[c]"
+          :aria-label="NOTE_COLOR_NAMES[c]"
+          @click="chooseColor(c)"
+        />
+        <button class="icon picker-close" title="닫기" aria-label="닫기" @click="pickerOpen = false">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" /></svg>
+        </button>
+      </div>
+    </header>
+    <main v-show="!collapsed" class="body">
+      <textarea
+        ref="textarea"
+        class="editor"
+        spellcheck="false"
+        :readonly="!ready || hiding"
+        aria-label="메모 내용"
+        @input="onInput"
+      />
+      <div v-if="failing || message" class="status" role="alert">
+        <span>{{ failing ? "저장하지 못했습니다. 다시 시도하는 중입니다." : message }}</span>
+        <button v-if="!failing" class="status-close" aria-label="닫기" @click="message = null">닫기</button>
+      </div>
+    </main>
+  </div>
+</template>
