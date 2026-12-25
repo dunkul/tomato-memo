@@ -124,7 +124,8 @@ fn monitor_areas(app: &AppHandle) -> (Vec<MonitorArea>, MonitorArea) {
 pub async fn open_note_window(app: &AppHandle, id: &str, win: &WindowState, focus: bool) -> Result<()> {
     let state = app.state::<AppState>();
     // 탭 창으로 보는 동안에는 포스트잇 창을 띄우지 않는다. 같은 메모를 두 창에서 고치지 않게 한다.
-    if state.view_mode() == ViewMode::Tabs {
+    // 복원하는 동안에도 띄우지 않는다. 복원이 끝나면 다시 연다.
+    if state.view_mode() == ViewMode::Tabs || state.is_restoring() {
         return Ok(());
     }
     let label = note_label(id);
@@ -159,8 +160,9 @@ pub async fn open_note_window(app: &AppHandle, id: &str, win: &WindowState, focu
         .visible(false)
         .focused(focus)
         .build()?;
-    // 만드는 사이에 탭 창으로 바뀌었으면 닫는다. 바꾸는 쪽이 창을 닫을 때 이 창은 아직 없었을 수 있다.
-    if state.view_mode() == ViewMode::Tabs {
+    // 만드는 사이에 탭 창으로 바뀌었거나 복원이 시작됐으면 닫는다.
+    // 바꾸는 쪽이 창을 닫을 때 이 창은 아직 없었을 수 있다.
+    if state.view_mode() == ViewMode::Tabs || state.is_restoring() {
         let _ = window.destroy();
         return Ok(());
     }
@@ -213,7 +215,7 @@ pub async fn open_list_window(app: &AppHandle) -> Result<()> {
 /// 포스트잇으로 보는 동안에는 띄우지 않는다.
 pub async fn open_tabs_window(app: &AppHandle, focus: bool) -> Result<()> {
     let state = app.state::<AppState>();
-    if state.view_mode() != ViewMode::Tabs {
+    if state.view_mode() != ViewMode::Tabs || state.is_restoring() {
         return Ok(());
     }
     if let Some(existing) = app.get_webview_window(TABS_LABEL) {
@@ -239,8 +241,8 @@ pub async fn open_tabs_window(app: &AppHandle, focus: bool) -> Result<()> {
         builder = builder.center();
     }
     let window = builder.build()?;
-    // 만드는 사이에 포스트잇으로 바뀌었으면 닫는다.
-    if state.view_mode() != ViewMode::Tabs {
+    // 만드는 사이에 포스트잇으로 바뀌었거나 복원이 시작됐으면 닫는다.
+    if state.view_mode() != ViewMode::Tabs || state.is_restoring() {
         let _ = window.destroy();
         return Ok(());
     }
@@ -766,6 +768,69 @@ fn switch_windows(app: &AppHandle, target: ViewMode) -> Result<()> {
     Ok(())
 }
 
+/// 백업에서 복원한다. 모든 창의 저장을 확인한 뒤 메모 창과 탭 창을 닫고, DB를 바꾸고, 다시 연다.
+/// 저장을 확인하지 못한 창이 있으면 아무것도 바꾸지 않는다. 창이 응답해야 하므로 별도 스레드에서 부른다.
+pub fn restore_backup(app: &AppHandle, name: &str) -> Result<()> {
+    let state = app.state::<AppState>();
+    // 보기 방식 바꾸기, 종료와 겹치지 않게 한다.
+    {
+        let mut switching = lock(&state.switching);
+        if *switching || *lock(&state.quitting) {
+            return Err(Error::Busy);
+        }
+        *switching = true;
+    }
+    let result = restore_now(app, name);
+    *lock(&state.switching) = false;
+    crate::tray::sync(app);
+    result
+}
+
+fn restore_now(app: &AppHandle, name: &str) -> Result<()> {
+    let state = app.state::<AppState>();
+    let source = crate::backup::resolve(state.backup_dir(), name)?;
+    // 창을 닫기 전에 확인한다. 쓸 수 없는 백업이면 아무것도 바꾸지 않는다.
+    db::check_backup(&source)?;
+
+    let flush = flush_all_editors(app, FLUSH_TIMEOUT);
+    if !flush.all_saved() {
+        flush.release(app);
+        return Err(Error::NotSaved);
+    }
+    save_tabs_bounds(app);
+    state.set_restoring(true);
+    let editors: Vec<String> = app.webview_windows().keys().filter(|l| is_editor(l)).cloned().collect();
+    for label in &editors {
+        if let Some(window) = app.get_webview_window(label) {
+            let _ = window.destroy();
+        }
+    }
+    wait_until_closed(app, &editors);
+    // 창이 닫히며 보낸 위치를 옛 DB에 먼저 쓴다. 복원한 DB에 옛 위치가 덮어쓰이지 않게 한다.
+    state.flush_bounds();
+
+    let restored = state.restore_db(&source);
+    state.set_restoring(false);
+    flush.release(app);
+    notify_list(app);
+    // 성공했든 아니든 창을 다시 연다. 실패했으면 DB는 그대로라 같은 창이 다시 뜬다.
+    let reopen = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = restore(&reopen).await {
+            eprintln!("메모 창을 다시 열 수 없습니다: {e}");
+        }
+    });
+    restored
+}
+
+/// 닫으라고 한 창이 정말 없어질 때까지 기다린다. 없어지기 전에 같은 이름으로 열면 사라질 창을 다시 쓰게 된다.
+fn wait_until_closed(app: &AppHandle, labels: &[String]) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while labels.iter().any(|l| app.get_webview_window(l).is_some()) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// 트레이의 "종료". 모든 메모의 저장을 확인한 뒤 끝낸다.
 /// 저장에 실패했거나 답하지 않은 창이 있으면 끝내지 않는다. 저장에 실패한 메모 창에는 오류가 표시된다.
 pub fn quit(app: &AppHandle) {
@@ -774,7 +839,8 @@ pub fn quit(app: &AppHandle) {
         let state = app.state::<AppState>();
         {
             let mut quitting = lock(&state.quitting);
-            if *quitting {
+            // 보기 방식을 바꾸거나 복원하는 중에는 끝내지 않는다. 끝난 뒤 다시 누르면 된다.
+            if *quitting || *lock(&state.switching) {
                 return;
             }
             *quitting = true;

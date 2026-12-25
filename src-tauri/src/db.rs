@@ -2,7 +2,8 @@
 
 use crate::backup;
 use crate::error::{Error, Result};
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::backup::{Backup, StepResult};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
 use serde::Serialize;
 use std::path::Path;
 
@@ -68,6 +69,57 @@ fn configure(conn: &Connection) -> Result<()> {
          PRAGMA foreign_keys=ON;
          PRAGMA busy_timeout=5000;",
     )?;
+    Ok(())
+}
+
+/// 복원할 수 있는 백업인지 확인한다. 열 수 있고, 망가지지 않았고, 이 앱이 읽을 수 있는 버전의
+/// 토마토메모 DB여야 한다. 파일을 읽기만 한다.
+pub fn check_backup(path: &Path) -> Result<()> {
+    let src = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let check: String = src.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+    if check != "ok" {
+        return Err(Error::InvalidInput("백업 파일이 망가졌습니다"));
+    }
+    let version = schema_version(&src)?;
+    let supported = MIGRATIONS.len() as i64;
+    if version > supported {
+        return Err(Error::DbTooNew { found: version, supported });
+    }
+    let has_notes: bool = src.query_row(
+        "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'notes'",
+        [],
+        |r| r.get(0),
+    )?;
+    if version == 0 || !has_notes {
+        return Err(Error::InvalidInput("토마토메모 백업 파일이 아닙니다"));
+    }
+    Ok(())
+}
+
+/// 지금 DB를 백업 파일의 내용으로 바꾼다. 바꾸기 직전 상태는 `before`에 백업한다.
+///
+/// SQLite의 백업 기능으로 모든 페이지를 한 번에 옮긴다. 한 트랜잭션이어서 중간에 실패하면
+/// 아무것도 바뀌지 않고, WAL 모드도 그대로 남는다. 옛 버전의 백업이면 마이그레이션까지 한다.
+pub fn restore_from(
+    conn: &mut Connection,
+    source: &Path,
+    before: &Path,
+    backup_dir: &Path,
+    now_ms: i64,
+) -> Result<()> {
+    // 지금 DB를 건드리기 전에 확인한다.
+    check_backup(source)?;
+    backup::vacuum_into(conn, before)?;
+    let src = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    {
+        let copy = Backup::new(&src, conn)?;
+        // 음수는 "남은 페이지를 모두"다. 끝나지 않고 돌아오면 copy가 사라질 때 모두 취소된다.
+        if copy.step(-1)? != StepResult::Done {
+            return Err(Error::InvalidInput("백업 파일을 다른 곳에서 쓰고 있어 복원하지 못했습니다"));
+        }
+    }
+    configure(conn)?;
+    migrate(conn, MIGRATIONS, backup_dir, now_ms)?;
     Ok(())
 }
 
@@ -785,6 +837,99 @@ mod tests {
         assert_eq!(parents, 1);
         let on: bool = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
         assert!(on, "실패해도 외래 키를 다시 켠다");
+    }
+
+    /// 메모 "a"와 설정 하나가 있는 DB를 백업한 파일.
+    fn backup_with_note(db: &mut TestDb) -> PathBuf {
+        create_note(&mut db.conn, "a", 10, &win()).unwrap();
+        save_content(&db.conn, "a", "백업한 내용
+- [ ] 우유", 20).unwrap();
+        set_view_mode(&db.conn, ViewMode::Tabs).unwrap();
+        let path = db.dir.path().join("backups").join("tomato-memo-2026-12-25-093005.db");
+        backup::vacuum_into(&db.conn, &path).unwrap();
+        path
+    }
+
+    fn contents(conn: &Connection) -> Vec<(String, String)> {
+        let mut stmt = conn.prepare("SELECT id, content FROM notes ORDER BY id").unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|r| r.unwrap()).collect()
+    }
+
+    #[test]
+    fn restore_brings_back_everything_and_keeps_the_state_before() {
+        let mut db = TestDb::new();
+        let source = backup_with_note(&mut db);
+        // 백업한 뒤에 바뀐 것들.
+        save_content(&db.conn, "a", "나중에 고친 내용", 30).unwrap();
+        create_note(&mut db.conn, "b", 40, &win()).unwrap();
+        hide_note(&mut db.conn, "a").unwrap();
+        set_view_mode(&db.conn, ViewMode::Sticky).unwrap();
+        let after_changes = contents(&db.conn);
+
+        let before = db.dir.path().join("backups").join("before-restore-1.db");
+        restore_from(&mut db.conn, &source, &before, &db.dir.path().join("backups"), 50).unwrap();
+
+        assert_eq!(contents(&db.conn), vec![("a".to_string(), "백업한 내용
+- [ ] 우유".to_string())]);
+        assert!(get_window(&db.conn, "a").unwrap().unwrap().is_visible, "창 상태도 그때로 돌아온다");
+        assert_eq!(view_mode(&db.conn).unwrap(), ViewMode::Tabs, "설정도 그때로 돌아온다");
+        let mode: String = db.conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        assert_eq!(mode.to_lowercase(), "wal");
+        let on: bool = db.conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
+        assert!(on);
+
+        // 다른 연결에서도 복원한 내용이 보인다.
+        let other = Connection::open(db.dir.path().join("memo.db")).unwrap();
+        assert_eq!(contents(&other), contents(&db.conn));
+
+        // 복원 직전 상태로 다시 되돌릴 수 있다.
+        let before_again = db.dir.path().join("backups").join("before-restore-2.db");
+        restore_from(&mut db.conn, &before, &before_again, &db.dir.path().join("backups"), 60).unwrap();
+        assert_eq!(contents(&db.conn), after_changes);
+        assert_eq!(view_mode(&db.conn).unwrap(), ViewMode::Sticky);
+    }
+
+    #[test]
+    fn restored_db_keeps_working() {
+        let mut db = TestDb::new();
+        let source = backup_with_note(&mut db);
+        let before = db.dir.path().join("backups").join("before-restore-1.db");
+        restore_from(&mut db.conn, &source, &before, &db.dir.path().join("backups"), 50).unwrap();
+        save_content(&db.conn, "a", "복원한 뒤 고침", 60).unwrap();
+        create_note(&mut db.conn, "c", 70, &win()).unwrap();
+        save_content(&db.conn, "c", "버릴 메모", 75).unwrap();
+        trash_note(&mut db.conn, "c", 80).unwrap();
+        assert_eq!(get_note(&db.conn, "a").unwrap().unwrap().content, "복원한 뒤 고침");
+        // 외래 키가 켜져 있어서 영구 삭제하면 창 상태도 함께 지워진다.
+        purge_note(&db.conn, "c").unwrap();
+        assert!(get_window(&db.conn, "c").unwrap().is_none());
+    }
+
+    #[test]
+    fn bad_backups_are_refused_without_touching_anything() {
+        let mut db = TestDb::new();
+        create_note(&mut db.conn, "a", 10, &win()).unwrap();
+        save_content(&db.conn, "a", "지금 내용", 20).unwrap();
+        let backups = db.dir.path().join("backups");
+        std::fs::create_dir_all(&backups).unwrap();
+
+        let not_db = backups.join("tomato-memo-2026-12-25-000001.db");
+        std::fs::write(&not_db, "이건 DB가 아니다".repeat(300)).unwrap();
+        let other_app = backups.join("tomato-memo-2026-12-25-000002.db");
+        Connection::open(&other_app).unwrap().execute_batch("CREATE TABLE t(v); PRAGMA user_version = 1;").unwrap();
+        let too_new = backups.join("tomato-memo-2026-12-25-000003.db");
+        backup::vacuum_into(&db.conn, &too_new).unwrap();
+        Connection::open(&too_new).unwrap().pragma_update(None, "user_version", 99).unwrap();
+        let empty = backups.join("tomato-memo-2026-12-25-000004.db");
+        Connection::open(&empty).unwrap().execute_batch("CREATE TABLE t(v);").unwrap();
+
+        for bad in [&not_db, &other_app, &too_new, &empty, &backups.join("없는 파일.db")] {
+            let before = backups.join("before-restore-x.db");
+            assert!(restore_from(&mut db.conn, bad, &before, &backups, 30).is_err(), "{}", bad.display());
+            assert!(!before.exists(), "거부하면 복원 직전 백업도 만들지 않는다");
+            assert_eq!(get_note(&db.conn, "a").unwrap().unwrap().content, "지금 내용");
+        }
+        assert!(matches!(check_backup(&too_new), Err(Error::DbTooNew { found: 99, .. })));
     }
 
     #[test]

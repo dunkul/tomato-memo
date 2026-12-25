@@ -155,6 +155,37 @@ pub async fn restore_note(app: AppHandle, state: State<'_, AppState>, id: String
 }
 
 /// 휴지통의 메모를 영구 삭제한다. 확인 창에서 삭제를 고른 경우에만 지우고 `true`를 돌려준다.
+/// 복원할 수 있는 백업. 최근 것부터.
+#[tauri::command]
+pub async fn list_backups(state: State<'_, AppState>) -> Result<Vec<crate::backup::BackupFile>> {
+    crate::backup::restorable(state.backup_dir())
+}
+
+/// 고른 백업으로 모든 메모를 되돌린다. 확인 창에서 "되돌리기"를 고른 경우에만 하고 `true`를 돌려준다.
+#[tauri::command]
+pub async fn restore_backup(app: AppHandle, window: WebviewWindow, name: String) -> Result<bool> {
+    const RESTORE: &str = "되돌리기";
+    // 첫 버튼이 기본 버튼이 되므로 "취소"를 앞에 둔다.
+    let answer = window
+        .dialog()
+        .message(
+            "이 백업의 상태로 모든 메모를 되돌릴까요?\n\n\
+             지금 상태는 따로 백업해 두므로 다시 되돌릴 수 있습니다.\n\
+             메모 창은 잠시 닫혔다가 다시 열립니다.",
+        )
+        .title("백업에서 복원")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom("취소".into(), RESTORE.into()))
+        .parent(&window)
+        .blocking_show_with_result();
+    if !matches!(&answer, MessageDialogResult::Custom(label) if label == RESTORE) {
+        return Ok(false);
+    }
+    // 창의 저장 확인을 기다리는 동안 다른 명령을 막지 않게 따로 돌린다.
+    tauri::async_runtime::spawn_blocking(move || windows::restore_backup(&app, &name)).await??;
+    Ok(true)
+}
+
 /// 내보낸 결과. 화면에 알린다.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

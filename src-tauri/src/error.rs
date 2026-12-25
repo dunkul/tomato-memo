@@ -12,6 +12,10 @@ pub enum Error {
     InvalidInput(&'static str),
     NotANoteWindow,
     NotATabsWindow,
+    /// 저장을 확인하지 못한 창이 있다.
+    NotSaved,
+    /// 보기 방식을 바꾸거나 종료하는 중이다.
+    Busy,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -30,6 +34,8 @@ impl fmt::Display for Error {
             Error::InvalidInput(what) => write!(f, "잘못된 값: {what}"),
             Error::NotANoteWindow => write!(f, "메모 창이 아닙니다"),
             Error::NotATabsWindow => write!(f, "탭 창이 아닙니다"),
+            Error::NotSaved => write!(f, "저장을 확인하지 못한 메모 창이 있습니다"),
+            Error::Busy => write!(f, "다른 작업을 하는 중입니다. 잠시 뒤 다시 해 주세요"),
         }
     }
 }

@@ -5,7 +5,7 @@ use crate::geometry::StoredBounds;
 use rusqlite::Connection;
 use crate::backup;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -33,6 +33,8 @@ pub struct AppState {
     pub switching: Mutex<bool>,
     backup_dir: PathBuf,
     backup_check: Mutex<BackupCheck>,
+    /// 백업에서 복원하는 중. 이때는 메모 창과 탭 창을 새로 띄우지 않는다.
+    restoring: Mutex<bool>,
 }
 
 /// 저장할 때마다 백업 폴더를 읽지 않도록 오늘 백업했는지를 기억한다.
@@ -82,7 +84,36 @@ impl AppState {
             switching: Mutex::new(false),
             backup_dir,
             backup_check: Mutex::new(BackupCheck::default()),
+            restoring: Mutex::new(false),
         }
+    }
+
+    pub fn backup_dir(&self) -> &Path {
+        &self.backup_dir
+    }
+
+    pub fn is_restoring(&self) -> bool {
+        *lock(&self.restoring)
+    }
+
+    pub fn set_restoring(&self, value: bool) {
+        *lock(&self.restoring) = value;
+    }
+
+    /// DB를 백업 파일의 내용으로 바꾸고, 메모리에 둔 값을 DB에 맞춘다. 창은 부르는 쪽이 닫고 연다.
+    /// 바꾸기 직전 상태는 `before-restore-…` 파일로 백업한다.
+    pub fn restore_db(&self, source: &Path) -> crate::error::Result<()> {
+        let now_ms = crate::windows::now_ms();
+        let before = backup::before_restore_path(&self.backup_dir, crate::platform::local_time(now_ms));
+        let mode = {
+            let mut conn = self.db();
+            db::restore_from(&mut conn, source, &before, &self.backup_dir, now_ms)?;
+            db::view_mode(&conn)?
+        };
+        *lock(&self.view_mode) = mode;
+        // 복원한 DB에는 오늘 백업이 없을 수 있다. 다음 저장 때 다시 확인한다.
+        *lock(&self.backup_check) = BackupCheck::default();
+        Ok(())
     }
 
     /// 오늘 자동 백업이 없으면 만든다. 앱을 시작할 때와 메모를 저장한 뒤 부른다.

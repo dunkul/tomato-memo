@@ -17,6 +17,8 @@ fn main() {
         "restore_note",
         "purge_note",
         "export_notes",
+        "list_backups",
+        "restore_backup",
         "tabs_list",
         "tabs_get_note",
         "tabs_save",

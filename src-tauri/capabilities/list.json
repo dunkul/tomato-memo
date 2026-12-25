@@ -13,6 +13,8 @@
     "allow-open-note",
     "allow-restore-note",
     "allow-purge-note",
-    "allow-export-notes"
+    "allow-export-notes",
+    "allow-list-backups",
+    "allow-restore-backup"
   ]
 }

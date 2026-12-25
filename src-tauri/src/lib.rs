@@ -71,6 +71,8 @@ pub fn run() {
             commands::restore_note,
             commands::purge_note,
             commands::export_notes,
+            commands::list_backups,
+            commands::restore_backup,
             commands::tabs_list,
             commands::tabs_get_note,
             commands::tabs_save,

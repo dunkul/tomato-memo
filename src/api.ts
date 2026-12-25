@@ -77,6 +77,17 @@ export interface ExportResult {
   failed: number;
 }
 
+/** 백업의 종류. daily는 하루 한 번 자동 백업이다. */
+export type BackupKind = "daily" | "beforeRestore" | "beforeMigration";
+
+export interface BackupFile {
+  name: string;
+  kind: BackupKind;
+  /** 만든 때(밀리초). */
+  createdAt: number;
+  size: number;
+}
+
 export type { UnlistenFn };
 
 export const api = {
@@ -122,6 +133,9 @@ export const api = {
   purgeNote: (id: string) => invoke<boolean>("purge_note", { id }),
   /** 폴더를 고르게 하고 모든 메모를 내보낸다. 폴더를 고르지 않았으면 null. */
   exportNotes: () => invoke<ExportResult | null>("export_notes"),
+  listBackups: () => invoke<BackupFile[]>("list_backups"),
+  /** 확인 창을 띄우고, 복원했으면 true. 메모 창은 닫혔다가 다시 열린다. */
+  restoreBackup: (name: string) => invoke<boolean>("restore_backup", { name }),
   onNotesChanged: (handler: () => void) => listen<null>("notes-changed", () => handler()),
 
   // 탭 창. 여러 메모를 다루므로 메모 id를 넘긴다.

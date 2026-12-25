@@ -3,6 +3,8 @@
 //! 자동 백업은 앱을 시작할 때, 그리고 날짜가 바뀐 뒤 처음 저장할 때 만든다.
 //! 파일 이름은 `tomato-memo-2026-12-25-183012.db`처럼 만든 시각(이 컴퓨터의 시간)이다.
 //! 이 이름의 파일만 세고 지운다. 마이그레이션 직전 백업이나 사용자가 넣은 파일은 건드리지 않는다.
+//!
+//! 복원하기 직전 상태는 `before-restore-…` 이름으로 따로 둔다. 14개 제한에 넣지 않는다.
 
 use crate::error::{Error, Result};
 use rusqlite::Connection;
@@ -10,6 +12,10 @@ use std::path::{Path, PathBuf};
 
 /// 자동 백업 파일 이름의 앞부분.
 const PREFIX: &str = "tomato-memo-";
+/// 복원 직전 백업 파일 이름의 앞부분.
+const BEFORE_RESTORE_PREFIX: &str = "before-restore-";
+/// 마이그레이션 직전 백업 파일 이름의 앞부분. db::migrate가 만든다.
+const BEFORE_MIGRATION_PREFIX: &str = "before-migration-";
 const EXTENSION: &str = ".db";
 /// 남겨 두는 자동 백업 개수.
 pub const KEEP: usize = 14;
@@ -70,14 +76,13 @@ impl LocalTime {
         format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
     }
 
+    /// "2026-12-25-183012"
+    fn stamp(&self) -> String {
+        format!("{}-{:02}{:02}{:02}", self.day_key(), self.hour, self.minute, self.second)
+    }
+
     fn file_name(&self) -> String {
-        format!(
-            "{PREFIX}{}-{:02}{:02}{:02}{EXTENSION}",
-            self.day_key(),
-            self.hour,
-            self.minute,
-            self.second
-        )
+        format!("{PREFIX}{}{EXTENSION}", self.stamp())
     }
 }
 
@@ -152,6 +157,91 @@ fn prune(dir: &Path, keep: usize) {
             eprintln!("오래된 백업을 지우지 못했습니다 ({}): {e}", old.display());
         }
     }
+}
+
+/// 복원하기 직전 상태를 둘 파일. 같은 초에 이미 있으면 뒤에 번호를 붙인다.
+pub fn before_restore_path(dir: &Path, now: LocalTime) -> PathBuf {
+    let stamp = now.stamp();
+    let mut path = dir.join(format!("{BEFORE_RESTORE_PREFIX}{stamp}{EXTENSION}"));
+    let mut n = 2;
+    while path.exists() {
+        path = dir.join(format!("{BEFORE_RESTORE_PREFIX}{stamp}-{n}{EXTENSION}"));
+        n += 1;
+    }
+    path
+}
+
+/// 백업의 종류.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Kind {
+    /// 하루 한 번 자동 백업.
+    Daily,
+    /// 복원하기 직전 상태.
+    BeforeRestore,
+    /// 마이그레이션하기 직전 상태.
+    BeforeMigration,
+}
+
+fn kind_of(file_name: &str) -> Option<Kind> {
+    if backup_day(file_name).is_some() {
+        Some(Kind::Daily)
+    } else if !file_name.ends_with(EXTENSION) {
+        None
+    } else if file_name.starts_with(BEFORE_RESTORE_PREFIX) {
+        Some(Kind::BeforeRestore)
+    } else if file_name.starts_with(BEFORE_MIGRATION_PREFIX) {
+        Some(Kind::BeforeMigration)
+    } else {
+        None
+    }
+}
+
+/// 복원할 수 있는 백업 파일 하나.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupFile {
+    pub name: String,
+    pub kind: Kind,
+    /// 파일을 만든 때(밀리초).
+    pub created_at: i64,
+    pub size: u64,
+}
+
+/// 복원할 수 있는 백업. 최근 것부터. 폴더가 없으면 비어 있다.
+pub fn restorable(dir: &Path) -> Result<Vec<BackupFile>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(e.into()),
+    };
+    let mut files: Vec<BackupFile> = entries
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_string();
+            let kind = kind_of(&name)?;
+            let meta = entry.metadata().ok().filter(|m| m.is_file())?;
+            // 만든 때를 알 수 없으면 고친 때를 쓴다. 백업 파일은 만든 뒤 고치지 않는다.
+            let time = meta.created().or_else(|_| meta.modified()).ok()?;
+            let created_at = time.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64;
+            Some(BackupFile { name, kind, created_at, size: meta.len() })
+        })
+        .collect();
+    files.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.name.cmp(&a.name)));
+    Ok(files)
+}
+
+/// 화면에서 고른 백업 이름을 백업 폴더 안의 경로로 바꾼다. 백업 폴더 밖이나 백업이 아닌 파일은 거부한다.
+pub fn resolve(dir: &Path, name: &str) -> Result<PathBuf> {
+    let plain = !name.is_empty() && !name.contains(['/', '\\', ':']) && name != "." && name != "..";
+    if !plain || kind_of(name).is_none() {
+        return Err(Error::InvalidInput("백업 파일 이름이 아닙니다"));
+    }
+    let path = dir.join(name);
+    if !path.is_file() {
+        return Err(Error::InvalidInput("백업 파일이 없습니다"));
+    }
+    Ok(path)
 }
 
 /// 자동 백업을 했는지.
@@ -307,6 +397,56 @@ mod tests {
         let all = names(&backups);
         assert!(all.contains(&"before-migration-v1-to-v2-777.db".to_string()));
         assert!(all.contains(&"내 백업.db".to_string()));
+    }
+
+    #[test]
+    fn lists_restorable_backups_newest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = dir.path().join("backups");
+        let conn = note_db(dir.path());
+        create(&conn, &backups, at(24, 9)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let before = before_restore_path(&backups, at(25, 9));
+        vacuum_into(&conn, &before).unwrap();
+        std::fs::write(backups.join("before-migration-v1-to-v2-777.db"), b"x").unwrap();
+        std::fs::write(backups.join("내 백업.db"), b"x").unwrap();
+        std::fs::write(backups.join("tomato-memo-2026-12-25-093005.db.partial"), b"x").unwrap();
+
+        let kinds: Vec<(String, Kind)> = restorable(&backups).unwrap().into_iter().map(|b| (b.name, b.kind)).collect();
+        assert_eq!(kinds.len(), 3, "{kinds:?}");
+        assert!(kinds.contains(&("before-migration-v1-to-v2-777.db".into(), Kind::BeforeMigration)));
+        let daily = kinds.iter().position(|(_, k)| *k == Kind::Daily).unwrap();
+        let restore = kinds.iter().position(|(_, k)| *k == Kind::BeforeRestore).unwrap();
+        assert!(restore < daily, "나중에 만든 것이 앞에 온다: {kinds:?}");
+    }
+
+    #[test]
+    fn before_restore_names_do_not_collide_and_are_not_pruned() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = dir.path().join("backups");
+        let conn = note_db(dir.path());
+        let first = before_restore_path(&backups, at(25, 9));
+        vacuum_into(&conn, &first).unwrap();
+        let second = before_restore_path(&backups, at(25, 9));
+        assert_ne!(first, second);
+        assert_eq!(second.file_name().unwrap(), "before-restore-2026-12-25-093005-2.db");
+        for day in 1..=(KEEP as u8 + 2) {
+            daily(&conn, &backups, at(day, 10)).unwrap();
+        }
+        assert!(first.exists(), "자동 백업을 정리할 때 지우지 않는다");
+    }
+
+    #[test]
+    fn resolve_only_accepts_backup_names_inside_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = dir.path().join("backups");
+        let conn = note_db(dir.path());
+        let made = create(&conn, &backups, at(25, 9)).unwrap();
+        let name = made.file_name().unwrap().to_str().unwrap();
+        assert_eq!(resolve(&backups, name).unwrap(), made);
+        for bad in ["", "..", "../memo.db", "..\\memo.db", "C:\\memo.db", "memo.db", "tomato-memo-2026-12-26-093005.db"] {
+            assert!(resolve(&backups, bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
